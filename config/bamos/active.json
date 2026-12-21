@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "mode": "active",
+  "detection_probability": 0.5,
+  "false_positive_probability": 0.01,
+  "belief_resolution": 0.5,
+  "observation_deduplication": true,
+  "information_gain_enabled": true,
+  "fusion_lambda": 0.3,
+  "miss_injection_rate": 0.0,
+  "random_seed": 100
+}

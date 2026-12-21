@@ -1,0 +1,123 @@
+[
+  {
+    "old": "scripts/human_placement_editor.py",
+    "new": "code/human_insertion/human_placement_editor.py",
+    "sha256_before_edit": "7772e8dbd80f4fc6b2a571350239b2b80994d94d8ffe1ee18662359883419a54"
+  },
+  {
+    "old": "scripts/test_human_insertion.py",
+    "new": "code/human_insertion/insertion.py",
+    "sha256_before_edit": "e1dbc19639fe97341287c4fe83c2254be842eb3d3d6999e3ae09acda35cebb23"
+  },
+  {
+    "old": "scripts/test_thermal_mobilesam.py",
+    "new": "code/thermal/thermal_mobilesam.py",
+    "sha256_before_edit": "634be52829899b36785d96b4d9e9fb70036cffffa0a5152f9a73616c21dc7a36"
+  },
+  {
+    "old": "scripts/test_thervideo_mobilesam.py",
+    "new": "code/thermal/thervideo_mobilesam.py",
+    "sha256_before_edit": "086553b9a761fff7b04e6b7e750a1cd466fd6c55ac1c1c60f0c1b6cbd8583ad9"
+  },
+  {
+    "old": "scripts/test_thervideo_yolo26.py",
+    "new": "code/thermal/thervideo_yolo.py",
+    "sha256_before_edit": "4d91163a196769b9d3fc37aafdd82cf09e2b94b34e296656cb40964a23426edb"
+  },
+  {
+    "old": "GroundingDINO",
+    "new": "third_party/GroundingDINO"
+  },
+  {
+    "old": "yolov7",
+    "new": "third_party/yolov7"
+  },
+  {
+    "old": "third_party/eigen.zip",
+    "new": "backups/archives/eigen.zip",
+    "sha256_before_edit": "9524b2977afb8fcd879370f6e88a2bc83ad02cb09d3dfb65c18c6ae2af67160e"
+  },
+  {
+    "old": "data/pointnav_weights.pth",
+    "new": "weights/vlfm/pointnav_weights.pth",
+    "sha256_before_edit": "ecb6f217fad7abed04dea5db36f1a88cf1d49e58943be4d283ba3de64c2ac2c2"
+  },
+  {
+    "old": "data/spot_pointnav_weights.pth",
+    "new": "weights/vlfm/spot_pointnav_weights.pth",
+    "sha256_before_edit": "5e7147ddc117a0e9dd914eb4da4774761c580bb6e712213b6dd30d16e735aa1b"
+  },
+  {
+    "old": "data/dummy_policy.pth",
+    "new": "weights/vlfm/dummy_policy.pth",
+    "sha256_before_edit": "2fb394ecf9057ef8743e042988079090413e2ec9cdc969b28cc6584cb5b3553c"
+  },
+  {
+    "old": "data/groundingdino_swint_ogc.pth",
+    "new": "weights/grounding_dino/groundingdino_swint_ogc.pth",
+    "sha256_before_edit": "3b3ca2563c77c69f651d7bd133e97139c186df06231157a64c507099c52bc799"
+  },
+  {
+    "old": "data/mobile_sam.pt",
+    "new": "weights/mobile_sam/mobile_sam.pt",
+    "sha256_before_edit": "6dbb90523a35330fedd7f1d3dfc66f995213d81b29a5ca8108dbcdd4e37d6c2f"
+  },
+  {
+    "old": "data/yolov7-e6e.pt",
+    "new": "weights/yolov7/yolov7-e6e.pt",
+    "sha256_before_edit": "b370120a414bf32b5d65fc808e5a32c8d9b3c63902d1bc41894fc9d86eccf9cb"
+  },
+  {
+    "old": "data/yolov26m.pt",
+    "new": "weights/yolo26/yolov26m.pt",
+    "sha256_before_edit": "821c28159c73c42f14273fcbc4c05a4583d4b1bd2cea9d2e7d84770b550a10d7"
+  },
+  {
+    "old": "data/weights/yolo26m",
+    "new": "weights/yolo26/yolo26m"
+  },
+  {
+    "old": "traced_model.pt",
+    "new": "runtime/yolov7/traced_model.pt",
+    "sha256_before_edit": "cb03d5a647cb5ee621fdd6e0a9ef5a107772ffb39de3b302a317691dad6a3f74"
+  },
+  {
+    "old": "lockfiles",
+    "new": "runtime/lockfiles"
+  },
+  {
+    "old": "pyproject.toml.bak",
+    "new": "backups/pyproject.toml.bak",
+    "sha256_before_edit": "39f42c327333ee929ff9eb359d65518ef090a6a6281447237c4eba60a067210f"
+  },
+  {
+    "old": "scripts/test_human_insertion.py.bak",
+    "new": "backups/scripts/test_human_insertion.py.bak",
+    "sha256_before_edit": "f82cd8f72805e7de31b6cfac3bc544b85351a10aa81acbd54bef6466a34294d4"
+  },
+  {
+    "old": "scripts/human_placement_editor.py.before_fix1",
+    "new": "backups/scripts/human_placement_editor.py.before_fix1",
+    "sha256_before_edit": "de2c1666664697f1b52473c85f2acf2eb68bd8941f7890706d7639e0055adef2"
+  },
+  {
+    "old": "scripts/human_placement_editor.py.before_v2",
+    "new": "backups/scripts/human_placement_editor.py.before_v2",
+    "sha256_before_edit": "c3c05f4c57149f02fcb3b0c8625073e1abe38d2115a610553d325800e4ef10c4"
+  },
+  {
+    "old": "scripts/test_thervideo_mobilesam.py.before_habitat",
+    "new": "backups/scripts/test_thervideo_mobilesam.py.before_habitat",
+    "sha256_before_edit": "4550ea1cf381008eb1d61c0334867840b64b02b468789c8715a29432ac5dfad6"
+  },
+  {
+    "old": "scripts/test_thervideo_yolo26.py.before_habitat",
+    "new": "backups/scripts/test_thervideo_yolo26.py.before_habitat",
+    "sha256_before_edit": "bdec50d0d97d04779f053f3a32f102e608a633eeb4712530adb5fa168c2ef12b"
+  },
+  {
+    "old": "scripts/test_thervideo_yolo26.py.before_yolov7",
+    "new": "backups/scripts/test_thervideo_yolo26.py.before_yolov7",
+    "sha256_before_edit": "843e3f19905d0ee6034ee47d88912b64ff0800ae7775f581bf23d6e314080d80"
+  }
+]
