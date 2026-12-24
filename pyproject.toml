@@ -22,8 +22,8 @@ dependencies = [
     "open3d >= 0.17.0",
     "transformers == 4.26.0",  # higher versions than 4.26.0 "break" BLIP-2 in LAVIS
     "timm == 0.4.12",
-    "frontier_exploration @ file:///media/user/data1/carl/workspace3/bamos_vlfm/third_party/frontier_exploration",
-    "mobile_sam @ file:///media/user/data1/carl/workspace3/bamos_vlfm/third_party/MobileSAM",
+    "frontier_exploration @ file:///media/user/data1/carl/workspace3/vlfm_ours/third_party/frontier_exploration",
+    "mobile_sam @ file:///media/user/data1/carl/workspace3/vlfm_ours/third_party/MobileSAM",
     "depth_camera_filtering @ git+https://github.com/naokiyokoyama/depth_camera_filtering",
     "opencv-python == 4.5.5.64"
 ]

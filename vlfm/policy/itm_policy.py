@@ -13,9 +13,6 @@ from vlfm.mapping.value_map import ValueMap
 from vlfm.nbv import create_exploration_planner
 from vlfm.policy.base_objectnav_policy import BaseObjectNavPolicy
 from vlfm.policy.utils.acyclic_enforcer import AcyclicEnforcer
-from vlfm.search_v2.config import SearchV2Config
-from vlfm.search_v2.controller import SearchV2Controller
-from vlfm.search_v2.cycle import FixedAcyclicEnforcer
 from vlfm.utils.geometry_utils import closest_point_within_threshold
 from vlfm.vlm.blip2itm import BLIP2ITMClient
 from vlfm.vlm.detections import ObjectDetections
@@ -57,16 +54,7 @@ class BaseITMPolicy(BaseObjectNavPolicy):
             use_max_confidence=use_max_confidence,
             obstacle_map=self._obstacle_map if sync_explored_areas else None,
         )
-        self._search_v2_config = SearchV2Config.from_env()
-        self._search_v2 = None
-        if self._search_v2_config is not None:
-            if self._search_v2_config.cycle_fix:
-                self._acyclic_enforcer = FixedAcyclicEnforcer()
-            else:
-                self._acyclic_enforcer = AcyclicEnforcer()
-            self._search_v2 = SearchV2Controller(self)
-        else:
-            self._acyclic_enforcer = AcyclicEnforcer()
+        self._acyclic_enforcer = AcyclicEnforcer()
         self._nbv_planner, self._exploration_mode = create_exploration_planner(
             map_size=self._obstacle_map.size if getattr(self, "_compute_frontiers", False) else 1000,
             ppm=self._obstacle_map.pixels_per_meter if getattr(self, "_compute_frontiers", False) else 20.0,
@@ -75,14 +63,9 @@ class BaseITMPolicy(BaseObjectNavPolicy):
     def _reset(self) -> None:
         super()._reset()
         self._value_map.reset()
-        if self._search_v2_config is not None and self._search_v2_config.cycle_fix:
-            self._acyclic_enforcer = FixedAcyclicEnforcer()
-        else:
-            self._acyclic_enforcer = AcyclicEnforcer()
+        self._acyclic_enforcer = AcyclicEnforcer()
         self._last_value = float("-inf")
         self._last_frontier = np.zeros(2)
-        if getattr(self, "_search_v2", None) is not None:
-            self._search_v2.reset()
         if getattr(self, "_nbv_planner", None) is not None:
             self._nbv_planner.reset()
 
@@ -129,6 +112,8 @@ class BaseITMPolicy(BaseObjectNavPolicy):
                 return torch.tensor([[int(direct_act)]], dtype=torch.long)
             if goal_xy is not None:
                 self._last_frontier = goal_xy
+                if nbv_info.get("reset_pointnav"):
+                    self._pointnav_policy.reset()
                 action = self._pointnav(goal_xy, stop=False)
                 if int(action.detach().cpu().reshape(-1)[0].item()) == 0:
                     return torch.tensor([[2]], dtype=torch.long)
@@ -232,20 +217,8 @@ class BaseITMPolicy(BaseObjectNavPolicy):
         # The points and values will be sorted in descending order
         sorted_pts, sorted_values = self._sort_frontiers_by_value(observations, frontiers)
         robot_xy = self._observations_cache["robot_xy"]
-        if getattr(self, "_search_v2", None) is not None:
-            best_frontier, best_value = self._search_v2.select_frontier(
-                self, observations, frontiers, sorted_pts, sorted_values)
-            os.environ["DEBUG_INFO"] = f"Best value: {best_value*100:.2f}%"
-            return best_frontier, best_value
-        search = getattr(self, "_search", None)
-        search = getattr(self, "_search", None)
-        if search is not None:
-            sorted_pts, sorted_values = search.sort(self, frontiers, sorted_pts, sorted_values)
         best_frontier_idx = None
-        top_two_values = search.signature if search is not None else tuple(sorted_values[:2])
-        if self._bamos is not None and self._bamos.config.information_gain_enabled and self._bamos.last_rank is not None:
-            # Preserve original semantic scale for cycle state signatures.
-            top_two_values = tuple(self._bamos.last_rank["semantic_top_two"])
+        top_two_values = tuple(sorted_values[:2])
 
         os.environ["DEBUG_INFO"] = ""
         # If there is a last point pursued, then we consider sticking to pursuing it
@@ -301,11 +274,6 @@ class BaseITMPolicy(BaseObjectNavPolicy):
         self._last_value = best_value
         self._last_frontier = best_frontier
         os.environ["DEBUG_INFO"] += f" Best value: {best_value*100:.2f}%"
-
-        if self._bamos is not None and self._bamos.config.information_gain_enabled:
-            self._bamos.selected(best_frontier)
-        if search is not None:
-            search.selected(best_frontier)
         return best_frontier, best_value
 
     def _get_policy_info(self, detections: ObjectDetections) -> Dict[str, Any]:

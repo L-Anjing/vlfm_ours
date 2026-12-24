@@ -1,28 +1,25 @@
-"""P0 Search-Verify Decoupled NBV (M-SN, M-D1, M-D2) — pure 2D BEV Python/NumPy.
+"""Search-Verify Decoupled NBV (M-SN, D1-Clean, D2-Clean) — pure 2D BEV Python/NumPy.
 
-Implements four targeted P0 architectural fixes over the RefBelief-Lite backbone:
-  Fix 1: Decoupled Search + Verification objective:
-           J(v) = G_search(v) + lambda_v * G_verify(v) - lambda_c * C(v)
-  Fix 2: Two-tier marginal observation gain:
-           - Scalar marginal quality for general space:
-               dQ_search(q | v) = max(0, Q_hat(q | v) - Q_best(q))
-               G_search(v) = sum_{q in O_t(v)} kappa_w(q) * (alpha_0 + alpha_1 * V_sem(q)) * dQ_search(q | v) * dA
-           - 6-sector (60-deg) directional marginal quality for suspected hypotheses:
-               dQ_verify(h | v) = max(0, Q_hat(h | v) - Q_best(h, k(h, v)))
-               G_verify(v) = sum_{h in H_sus} W_h * dQ_verify(h | v)
-  Fix 3: Instance-level suppression & two-tier hypothesis lifecycle (SUSPECTED / CONFIRMED / REJECTED)
-         WITHOUT 1.0 m spatial zeroing of Q_best(q). Pluggable ``ingest_clue`` entry point ready for
-         Stage-2 thermal anomalies.
-  Fix 4: Explicit score-margin switching hysteresis ``J(v_new) - J(v_curr) > delta_switch`` +
-         stability telemetry (switches/100 steps, ping-pong switches, abandoned path meters).
+Implements the clean Stage-1 Multi-Target Search-Verify architecture:
+  - Subsystem A: Unified Global Goal Lifecycle & Stall Escape
+      * Single source of truth for goal matching, arrival, suppression, and stall thresholds
+      * Stable Frontier identity (probes score viewpoints; never overwrite arrival anchor with receding probe)
+      * Stall fallback strictly excludes suppressed frontiers and runs bounded local escape scan
+      * Stashes and resumes active global frontier across bounded local maneuvers (with one-shot PointNav reset)
+  - Subsystem B: Unified VerificationManager & Real Parallax
+      * Immediate early termination of local action queue on hypothesis resolution or physical collision (<0.05 m)
+      * Temporary local obstacle marking on unmapped collision cells + unified pose/cluster cooldowns
+      * Continuous viewpoint correlation kernel rho(v_new, V_h) (translation + target-centered azimuth Gaussian,
+        sigma_phi = 30 deg) with novelty discounting D_i(h) for BOTH positive and negative evidence
+      * Strict non-overlapping local_verify (<=3.0 m & <=6 actions) vs remote_verify routing + >=0.55 m clearance
+  - Subsystem C: Clean disjoint counters & final-state hypothesis table export for offline GT evaluation.
 
 Modes:
   - "spatialnav_style"   (M-SN): Simplified SpatialNav-style scalar count/diminishing-return baseline
-                                 (not a full paper reproduction); no semantics, no G_verify.
-  - "marginal_search"    (M-D1): Scalar marginal G_search - lambda_c * C + <=6-step local re-obs +
-                                 instance-level suppression + hysteresis; G_verify disabled.
-  - "search_verify_full" (M-D2): M-D1 + decoupled G_verify + two-tier hypothesis lifecycle +
-                                 6-sector directional marginal gain + local verification poses.
+  - "marginal_search"    (D1-Clean): Scalar marginal G_search - lambda_c * C + <=6-step local re-obs +
+                                     unified goal lifecycle; VerificationManager disabled.
+  - "search_verify_full" (D2-Clean): D1-Clean + decoupled G_verify + unified VerificationManager +
+                                     continuous parallax discounting + local/remote verify routing.
 """
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -30,6 +27,7 @@ import math
 import os
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+import cv2
 import numpy as np
 
 from vlfm.navigation.astar_lookahead import (
@@ -65,35 +63,69 @@ SEARCH_VERIFY_MODES = (
 
 
 @dataclass(frozen=True)
+class GoalLifecycleConfig:
+    """Single source of truth for global goal matching, arrival, hysteresis, and stall."""
+    goal_match_radius_m: float = 0.85
+    frontier_arrival_tol_m: float = 0.65
+    pose_arrival_tol_m: float = 0.45
+    delta_switch: float = 0.15
+    min_hold_gain: float = 0.12
+    switch_cooldown_steps: int = 4
+    max_hold_steps_without_progress: int = 22
+    stall_net_disp_m: float = 0.25
+    suppress_cooldown_steps: int = 40
+    suppress_radius_m: float = 0.75
+    escape_scan_steps: int = 4
+
+
+@dataclass
+class ActiveGoalState:
+    goal_id: int
+    kind: str  # "frontier" | "remote_verify" | "historical"
+    anchor_xy: np.ndarray  # stable frontier coordinate or pose coordinate
+    probe_xy: np.ndarray  # scored viewpoint coordinate
+    yaw: float
+    set_step: int
+    hold_start_xy: np.ndarray
+    hold_start_step: int
+    hyp_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
 class SearchVerifyConfig(RefBeliefLiteConfig):
     exploration_mode: str = "search_verify_full"
 
-    # Fix 1 & 2A: Search gain weights (calibrated & frozen via 2-ep check:
-    #   g_search ~ 0.24±0.15, weighted_cost(lc=0.025) ~ 0.12±0.08, delta_switch=0.15)
+    # Search & verification weights
     alpha_0: float = 0.50
     alpha_1: float = 3.75
-    lambda_v: float = 0.55  # G_verify weight (M-D2)
-    lambda_cost: float = 0.025  # A* path length cost (global, per meter)
-    lambda_local_action: float = 0.035  # per discrete action cost for local <=6-step views
+    lambda_v: float = 0.55
+    lambda_cost: float = 0.025
+    lambda_local_action: float = 0.035
 
-    # M-SN simplified SpatialNav-style parameters
-    sn_c_max: float = 5.0  # S_t(q) in [1, C_max], R_t(q) = (C_max - S_t) / (C_max - 1)
+    # M-SN simplified SpatialNav-style parameter
+    sn_c_max: float = 5.0
 
-    # Fix 2B & Fix 3: Hypothesis lifecycle & 6-sector verification (M-D2)
-    n_sectors: int = 6  # 60 deg per azimuth sector
+    # Subsystem B: Continuous parallax verification & unified VerificationManager (M-D2)
+    n_sectors: int = 6  # kept for backward-compat telemetry
     hyp_assoc_radius_m: float = 1.0
-    hyp_confirm_quality: float = 0.55  # clear observation threshold Q >= 0.55
-    hyp_min_pos_views: int = 2  # >=2 consistent views to confirm SUSPECTED
-    hyp_min_neg_views: int = 2  # >=2 clear negative views to reject SUSPECTED
-    hyp_view_sep_m: float = 0.25  # minimum camera motion to count a distinct view
-    hyp_local_verify_radius_m: float = 3.5
-    weak_coco_low_conf: float = 0.45  # weak/borderline clue lower bound for COCO (accept=0.80)
-    weak_non_coco_low_conf: float = 0.25  # weak/borderline clue lower bound for non-COCO (accept=0.40)
+    hyp_confirm_quality: float = 0.55
+    hyp_pos_confirm_evidence: float = 0.90  # cumulative novelty-discounted positive evidence
+    hyp_neg_reject_evidence: float = 1.05  # cumulative novelty-discounted negative evidence
+    parallax_sigma_phi_deg: float = 30.0  # target-centered azimuth Gaussian std
+    parallax_sigma_pos_m: float = 1.0  # camera translation correlation std
+    hyp_local_verify_radius_m: float = 3.0  # strict non-overlapping boundary: <=3.0m local, >3.0m remote
+    max_verify_attempts: int = 2
+    verify_cluster_radius_m: float = 2.0
+    verify_cluster_max_triggers: int = 2
+    verify_cluster_cooldown_steps: int = 30
+    verify_min_clearance_m: float = 0.55
+    weak_coco_low_conf: float = 0.45
+    weak_non_coco_low_conf: float = 0.25
 
     # Local re-observation / verification budgets & cooldowns
     local_max_actions: int = 6
     local_cooldown_steps: int = 18
-    local_verify_cooldown_steps: int = 8  # shorter cooldown for active hypothesis verification
+    local_verify_cooldown_steps: int = 10
     local_pose_cooldown_steps: int = 35
     local_pose_cooldown_radius_m: float = 1.4
     local_min_step: int = 16
@@ -101,12 +133,17 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
     local_verify_min_gain: float = 0.18
     local_sn_min_gain: float = 0.30
     local_rel_score_ratio: float = 0.65
+    collision_disp_thresh_m: float = 0.05
+    temp_block_ttl_steps: int = 60
 
-    # Fix 4: Score-margin switching hysteresis
-    delta_switch: float = 0.15  # switch global target only if J(new) - J(curr) > delta_switch
+    # Subsystem A: Unified goal lifecycle (single source of truth)
+    lifecycle: GoalLifecycleConfig = field(default_factory=GoalLifecycleConfig)
+
+    # Convenience mirrors (synced with lifecycle)
+    delta_switch: float = 0.15
     min_hold_gain: float = 0.12
     switch_cooldown_steps: int = 4
-    arrival_tol_m: float = 0.45
+    arrival_tol_m: float = 0.65
     max_hold_steps_without_progress: int = 22
     stall_net_disp_m: float = 0.25
     suppress_cooldown_steps: int = 40
@@ -136,6 +173,8 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
         ]:
             if os.environ.get(env_k):
                 kwargs[field_k] = float(os.environ[env_k])
+        if "delta_switch" in kwargs:
+            kwargs["lifecycle"] = GoalLifecycleConfig(delta_switch=float(kwargs["delta_switch"]))
         return cls(**kwargs)
 
     @property
@@ -168,18 +207,50 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
 
     @property
     def disable_spatial_zeroing(self) -> bool:
-        """Fix 3: All P0 arms use instance-level suppression only (NEVER zero Q_best/U_sp)."""
         return True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
 
+def azimuth_angle(hyp_xy: Sequence[float], cam_xy: Sequence[float]) -> float:
+    """Target-centered viewing azimuth phi in [-pi, pi] from hypothesis toward camera."""
+    return float(math.atan2(float(cam_xy[1]) - float(hyp_xy[1]), float(cam_xy[0]) - float(hyp_xy[0])))
+
+
 def azimuth_sector(hyp_xy: Sequence[float], cam_xy: Sequence[float], n_sectors: int = 6) -> int:
-    """Compute viewing azimuth sector k in [0, n_sectors - 1] from hypothesis toward camera."""
-    psi = math.atan2(float(cam_xy[1]) - float(hyp_xy[1]), float(cam_xy[0]) - float(hyp_xy[0]))
-    norm = (psi + math.pi) / (2.0 * math.pi)  # [0, 1)
+    """Discrete sector helper retained for telemetry compatibility."""
+    psi = azimuth_angle(hyp_xy, cam_xy)
+    norm = (psi + math.pi) / (2.0 * math.pi)
     return int(math.floor(norm * n_sectors)) % n_sectors
+
+
+def viewpoint_correlation(
+    cam_xy: Sequence[float],
+    phi: float,
+    prior_views: Sequence[Tuple[np.ndarray, float]],
+    sigma_phi_rad: float,
+    sigma_pos_m: float,
+) -> float:
+    """Continuous viewpoint correlation rho(v_new, V_h) in [0, 1].
+
+    Combines target-centered azimuth Gaussian K(phi_v, phi_i) = exp(-d_ang^2 / (2*sigma_phi^2))
+    with camera translation baseline exp(-||p_v - p_i||^2 / (2*sigma_pos^2)).
+    Stationary consecutive views yield rho = 1.0 (zero novelty discount D = 0.0).
+    """
+    if not prior_views:
+        return 0.0
+    p = np.asarray(cam_xy, dtype=float).reshape(2)
+    inv_2s_phi = 0.5 / max(sigma_phi_rad, 1e-6) ** 2
+    inv_2s_pos = 0.5 / max(sigma_pos_m, 1e-6) ** 2
+    max_rho = 0.0
+    for p_prev, phi_prev in prior_views:
+        d_ang = _wrap_angle(phi - phi_prev)
+        d_pos2 = float(np.sum((p - p_prev) ** 2))
+        rho = math.exp(-d_ang * d_ang * inv_2s_phi) * math.exp(-d_pos2 * inv_2s_pos)
+        if rho > max_rho:
+            max_rho = rho
+    return float(max(0.0, min(1.0, max_rho)))
 
 
 def predict_single_view_quality(
@@ -220,6 +291,15 @@ def predict_single_view_quality(
     return float(max(0.0, min(1.0, q)))
 
 
+def compute_clearance_map_m(occupied: np.ndarray, ppm: float) -> np.ndarray:
+    """Euclidean distance (meters) from every cell to nearest occupied cell."""
+    free_u8 = (~np.asarray(occupied, dtype=bool)).astype(np.uint8)
+    if not np.any(occupied):
+        return np.full(occupied.shape, 99.0, dtype=np.float32)
+    dist_px = cv2.distanceTransform(free_u8, cv2.DIST_L2, 5)
+    return (dist_px / max(float(ppm), 1e-6)).astype(np.float32)
+
+
 @dataclass
 class TargetHypothesis:
     hyp_id: int
@@ -227,21 +307,21 @@ class TargetHypothesis:
     status: str  # "SUSPECTED" | "CONFIRMED" | "REJECTED"
     first_step: int
     last_pos_step: int
-    sector_best_q: np.ndarray  # shape (K_sec,)
+    pos_views: List[Tuple[np.ndarray, float]] = field(default_factory=list)
+    neg_views: List[Tuple[np.ndarray, float]] = field(default_factory=list)
+    pos_evidence: float = 0.0
+    neg_evidence: float = 0.0
     positive_views: int = 1
-    positive_sectors: Set[int] = field(default_factory=set)
     negative_views: int = 0
-    negative_sectors: Set[int] = field(default_factory=set)
     max_conf: float = 0.0
     max_pos_quality: float = 0.0
-    weight: float = 1.0  # W_h: 1.0 while SUSPECTED, 0.0 once CONFIRMED or REJECTED
+    weight: float = 1.0
     was_initially_suspected: bool = True
     confirm_step: Optional[int] = None
     reject_step: Optional[int] = None
-    last_pos_cam_xy: Optional[np.ndarray] = None
-    last_neg_cam_xy: Optional[np.ndarray] = None
-    last_neg_step: int = -999
-    source: str = "rgb"  # pluggable: "rgb" | "weak_rgb" | "thermal"
+    verify_attempts: int = 0
+    last_verify_step: int = -999
+    source: str = "rgb"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -253,39 +333,92 @@ class TargetHypothesis:
             "reject_step": None if self.reject_step is None else int(self.reject_step),
             "positive_views": int(self.positive_views),
             "negative_views": int(self.negative_views),
-            "n_pos_sectors": len(self.positive_sectors),
-            "n_neg_sectors": len(self.negative_sectors),
+            "pos_evidence": round(float(self.pos_evidence), 4),
+            "neg_evidence": round(float(self.neg_evidence), 4),
             "max_conf": round(float(self.max_conf), 4),
             "max_pos_quality": round(float(self.max_pos_quality), 4),
             "was_initially_suspected": bool(self.was_initially_suspected),
+            "verify_attempts": int(self.verify_attempts),
             "weight": float(self.weight),
             "source": self.source,
         }
 
 
-class HypothesisManager:
-    """Two-tier instance memory (SUSPECTED / CONFIRMED / REJECTED) with 6-sector tracking.
-
-    Pluggable ``ingest_clue`` accepts standard RGB detections, weak/borderline RGB clues,
-    or Stage-2 thermal anomalies through the exact same interface.
-    """
+class VerificationManager:
+    """Unified two-tier hypothesis lifecycle, continuous parallax evidence, and verify routing."""
 
     def __init__(self, config: SearchVerifyConfig) -> None:
         self.config = config
+        self._sigma_phi_rad = math.radians(float(config.parallax_sigma_phi_deg))
+        self._sigma_pos_m = float(config.parallax_sigma_pos_m)
         self.reset()
 
     def reset(self) -> None:
         self.hypotheses: List[TargetHypothesis] = []
         self._next_id: int = 0
-        self.verify_recovery_count: int = 0  # SUSPECTED -> CONFIRMED promotions
-        self.false_clue_reject_count: int = 0  # SUSPECTED -> REJECTED demotions
         self.immediate_confirm_count: int = 0
+        # Unified cluster anti-starvation tracker: list of (zone_xy, count, cooldown_until_step)
+        self._cluster_log: List[Tuple[np.ndarray, int, int]] = []
 
     def suspected(self) -> List[TargetHypothesis]:
         return [h for h in self.hypotheses if h.status == "SUSPECTED" and h.weight > 0.0]
 
     def confirmed(self) -> List[TargetHypothesis]:
         return [h for h in self.hypotheses if h.status == "CONFIRMED"]
+
+    def eligible_suspected(self, step: int) -> List[TargetHypothesis]:
+        """Suspected hypotheses eligible for active verification (attempts < cap & cluster not cooled)."""
+        out = []
+        for h in self.suspected():
+            if h.verify_attempts >= self.config.max_verify_attempts:
+                continue
+            if self.is_cluster_cooled(h.centroid_3d[:2], step):
+                continue
+            out.append(h)
+        return out
+
+    def get_hypothesis(self, hyp_id: Optional[int]) -> Optional[TargetHypothesis]:
+        if hyp_id is None:
+            return None
+        for h in self.hypotheses:
+            if h.hyp_id == hyp_id:
+                return h
+        return None
+
+    def is_cluster_cooled(self, xy: Sequence[float], step: int) -> bool:
+        p = np.asarray(xy, dtype=float).reshape(2)
+        self._cluster_log = [(z, c, exp) for (z, c, exp) in self._cluster_log if exp > step]
+        for z, c, _ in self._cluster_log:
+            if float(np.linalg.norm(p - z)) <= self.config.verify_cluster_radius_m and c >= self.config.verify_cluster_max_triggers:
+                return True
+        return False
+
+    def record_verify_attempt(self, hyp_id: Optional[int], step: int) -> None:
+        h = self.get_hypothesis(hyp_id)
+        if h is None:
+            return
+        h.verify_attempts += 1
+        h.last_verify_step = int(step)
+        hxy = h.centroid_3d[:2].copy()
+        self._cluster_log = [(z, c, exp) for (z, c, exp) in self._cluster_log if exp > step]
+        for idx, (z, c, _exp) in enumerate(self._cluster_log):
+            if float(np.linalg.norm(hxy - z)) <= self.config.verify_cluster_radius_m:
+                self._cluster_log[idx] = (z, c + 1, int(step) + self.config.verify_cluster_cooldown_steps)
+                return
+        self._cluster_log.append((hxy, 1, int(step) + self.config.verify_cluster_cooldown_steps))
+
+    @property
+    def verify_recovery_count(self) -> int:
+        """Clean final-state count: started SUSPECTED and currently CONFIRMED."""
+        return sum(1 for h in self.hypotheses if h.status == "CONFIRMED" and h.was_initially_suspected)
+
+    @property
+    def false_clue_reject_count(self) -> int:
+        """Clean final-state count: currently REJECTED (reactivated hypotheses NEVER retain a count)."""
+        return sum(1 for h in self.hypotheses if h.status == "REJECTED")
+
+    def export_final_hypotheses(self) -> List[Dict[str, Any]]:
+        return [h.to_dict() for h in self.hypotheses]
 
     def _find_match(self, centroid_3d: np.ndarray) -> Optional[TargetHypothesis]:
         best_h: Optional[TargetHypothesis] = None
@@ -310,90 +443,77 @@ class HypothesisManager:
         origin: int = 500,
         source: str = "rgb",
     ) -> Tuple[TargetHypothesis, bool]:
-        """Ingest a target clue (accepted high-tier detection, weak clue, or thermal anomaly).
-
-        Returns ``(hypothesis, newly_confirmed)``.
-        """
+        """Ingest a target clue using continuous parallax novelty discounting (no time shortcuts)."""
         c3 = np.asarray(centroid_3d, dtype=float).reshape(3)
         cxy = np.asarray(cam_xy, dtype=float).reshape(2)
         q_view = predict_single_view_quality(
             c3[:2], cxy, cam_yaw, self.config.sensor, occupied=occupied, ppm=ppm, origin=origin
         )
-        # If detection came from just outside 3.0m sensor peak, give small baseline quality
         if q_view <= 0.0:
             dist = float(np.linalg.norm(c3[:2] - cxy))
             q_view = max(0.05, min(0.45, math.exp(-0.5 * ((dist - self.config.sensor.optimal_range_m) / 1.5) ** 2)))
-        sec = azimuth_sector(c3[:2], cxy, self.config.n_sectors)
 
         matched = self._find_match(c3)
         if matched is not None:
-            matched.sector_best_q[sec] = max(float(matched.sector_best_q[sec]), q_view)
+            phi = azimuth_angle(matched.centroid_3d[:2], cxy)
             matched.max_conf = max(matched.max_conf, float(conf))
             matched.max_pos_quality = max(matched.max_pos_quality, q_view)
             matched.last_pos_step = int(step)
 
             if matched.status == "CONFIRMED":
-                # Instance-level deduplication: update centroid running mean, W_h stays 0.0
-                n = matched.positive_views
-                matched.centroid_3d = (matched.centroid_3d * n + c3) / float(n + 1)
-                matched.positive_views = n + 1
-                matched.positive_sectors.add(sec)
+                rho = viewpoint_correlation(cxy, phi, matched.pos_views, self._sigma_phi_rad, self._sigma_pos_m)
+                d_nov = 1.0 - rho
+                if d_nov > 0.05:
+                    n = matched.positive_views
+                    matched.centroid_3d = (matched.centroid_3d * n + c3) / float(n + 1)
+                    matched.positive_views = n + 1
+                    matched.pos_views.append((cxy.copy(), phi))
                 matched.weight = 0.0
                 return matched, False
 
             if matched.status == "REJECTED":
-                # Only revive if high-tier clear observation arrives
+                # Reactivate on strong high-quality evidence (cleanly clears reject_step)
                 if is_high_tier and q_view >= self.config.hyp_confirm_quality:
                     matched.status = "CONFIRMED"
                     matched.weight = 0.0
+                    matched.reject_step = None
                     matched.confirm_step = int(step)
                     matched.centroid_3d = c3.copy()
+                    matched.pos_views.append((cxy.copy(), phi))
                     matched.positive_views += 1
-                    matched.positive_sectors.add(sec)
+                    matched.pos_evidence += q_view
                     return matched, True
                 return matched, False
 
-            # Status == "SUSPECTED"
-            distinct_view = (
-                matched.last_pos_cam_xy is None
-                or float(np.linalg.norm(cxy - matched.last_pos_cam_xy)) >= self.config.hyp_view_sep_m
-                or sec not in matched.positive_sectors
-                or (int(step) - matched.first_step) >= 2
-            )
-            if distinct_view:
+            # Status == "SUSPECTED": apply continuous parallax novelty discount D_i(h) = 1 - max_j rho(v_i, v_j)
+            rho = viewpoint_correlation(cxy, phi, matched.pos_views, self._sigma_phi_rad, self._sigma_pos_m)
+            d_nov = max(0.0, 1.0 - rho)
+            if d_nov > 1e-4:
+                matched.pos_evidence += q_view * d_nov
+            if d_nov >= 0.15:
                 n = matched.positive_views
                 matched.centroid_3d = (matched.centroid_3d * n + c3) / float(n + 1)
                 matched.positive_views = n + 1
-                matched.positive_sectors.add(sec)
-                matched.last_pos_cam_xy = cxy.copy()
+                matched.pos_views.append((cxy.copy(), phi))
 
-            # Promote SUSPECTED -> CONFIRMED:
-            #  (a) high-tier clear view, OR
-            #  (b) >=2 consistent views (with high-tier OR distinct sector + clear quality)
+            # Strict promotion: either high-tier clear view, OR real-parallax accumulated evidence
+            # with high-tier or clear quality (stationary frames have d_nov == 0 and CANNOT promote)
             can_confirm = (
                 (is_high_tier and q_view >= self.config.hyp_confirm_quality)
                 or (
-                    is_high_tier
-                    and matched.positive_views >= self.config.hyp_min_pos_views
-                )
-                or (
-                    matched.positive_views >= self.config.hyp_min_pos_views
-                    and len(matched.positive_sectors) >= 2
-                    and matched.max_pos_quality >= self.config.hyp_confirm_quality
+                    matched.pos_evidence >= self.config.hyp_pos_confirm_evidence
+                    and (is_high_tier or matched.max_pos_quality >= self.config.hyp_confirm_quality)
                 )
             )
             if can_confirm:
                 matched.status = "CONFIRMED"
                 matched.weight = 0.0
                 matched.confirm_step = int(step)
-                if matched.was_initially_suspected:
-                    self.verify_recovery_count += 1
                 return matched, True
             return matched, False
 
         # New hypothesis
-        sec_vec = np.zeros(self.config.n_sectors, dtype=np.float32)
-        sec_vec[sec] = float(q_view)
+        phi0 = azimuth_angle(c3[:2], cxy)
         if is_high_tier and q_view >= self.config.hyp_confirm_quality:
             hyp = TargetHypothesis(
                 hyp_id=self._next_id,
@@ -401,15 +521,14 @@ class HypothesisManager:
                 status="CONFIRMED",
                 first_step=int(step),
                 last_pos_step=int(step),
-                sector_best_q=sec_vec,
+                pos_views=[(cxy.copy(), phi0)],
+                pos_evidence=float(q_view),
                 positive_views=1,
-                positive_sectors={sec},
                 max_conf=float(conf),
                 max_pos_quality=float(q_view),
                 weight=0.0,
                 was_initially_suspected=False,
                 confirm_step=int(step),
-                last_pos_cam_xy=cxy.copy(),
                 source=source,
             )
             self._next_id += 1
@@ -423,14 +542,13 @@ class HypothesisManager:
             status="SUSPECTED",
             first_step=int(step),
             last_pos_step=int(step),
-            sector_best_q=sec_vec,
+            pos_views=[(cxy.copy(), phi0)],
+            pos_evidence=float(q_view),
             positive_views=1,
-            positive_sectors={sec},
             max_conf=float(conf),
             max_pos_quality=float(q_view),
             weight=1.0,
             was_initially_suspected=True,
-            last_pos_cam_xy=cxy.copy(),
             source=source,
         )
         self._next_id += 1
@@ -446,7 +564,7 @@ class HypothesisManager:
         ppm: float,
         origin: int,
     ) -> int:
-        """Update SUSPECTED hypotheses clearly viewed without matching detection."""
+        """Novelty-discounted negative exclusion: E_h^- += Q_i(h) * D_i(h) * I[NO_DET]."""
         cxy = np.asarray(cam_xy, dtype=float).reshape(2)
         rejected_now = 0
         for h in self.hypotheses:
@@ -457,24 +575,18 @@ class HypothesisManager:
             )
             if q_now < self.config.hyp_confirm_quality:
                 continue
-            sec = azimuth_sector(h.centroid_3d[:2], cxy, self.config.n_sectors)
-            h.sector_best_q[sec] = max(float(h.sector_best_q[sec]), q_now)
-            distinct_neg = (
-                h.last_neg_cam_xy is None
-                or float(np.linalg.norm(cxy - h.last_neg_cam_xy)) >= self.config.hyp_view_sep_m
-                or sec not in h.negative_sectors
-                or (int(step) - h.last_neg_step) >= 2
-            )
-            if distinct_neg:
+            phi = azimuth_angle(h.centroid_3d[:2], cxy)
+            rho = viewpoint_correlation(cxy, phi, h.neg_views, self._sigma_phi_rad, self._sigma_pos_m)
+            d_nov = max(0.0, 1.0 - rho)
+            if d_nov > 1e-4:
+                h.neg_evidence += q_now * d_nov
+            if d_nov >= 0.15 or not h.neg_views:
                 h.negative_views += 1
-                h.negative_sectors.add(sec)
-                h.last_neg_cam_xy = cxy.copy()
-                h.last_neg_step = int(step)
-            if h.negative_views >= self.config.hyp_min_neg_views or len(h.negative_sectors) >= 2:
+                h.neg_views.append((cxy.copy(), phi))
+            if h.neg_evidence >= self.config.hyp_neg_reject_evidence:
                 h.status = "REJECTED"
                 h.weight = 0.0
                 h.reject_step = int(step)
-                self.false_clue_reject_count += 1
                 rejected_now += 1
         return rejected_now
 
@@ -485,21 +597,89 @@ class HypothesisManager:
         occupied: Optional[np.ndarray] = None,
         ppm: float = 20.0,
         origin: int = 500,
-    ) -> float:
-        """Compute G_verify(v) = sum_{h in H_sus} W_h * max(0, Q_hat(h|v) - Q_best(h, k(h,v)))."""
+        step: Optional[int] = None,
+        allowed_hyp_ids: Optional[Set[int]] = None,
+    ) -> Tuple[float, Optional[int]]:
+        """Compute G_verify(v) = sum_h W_h * Q_hat(h|v) * (1 - max_j rho(v, v_j)) and best hyp_id."""
+        cxy = np.asarray(cam_xy, dtype=float).reshape(2)
         total = 0.0
-        for h in self.hypotheses:
-            if h.status != "SUSPECTED" or h.weight <= 0.0:
+        best_hyp_id: Optional[int] = None
+        best_contrib = 0.0
+        pool = self.eligible_suspected(step) if step is not None else self.suspected()
+        for h in pool:
+            if allowed_hyp_ids is not None and h.hyp_id not in allowed_hyp_ids:
                 continue
             q_hat = predict_single_view_quality(
-                h.centroid_3d[:2], cam_xy, cam_yaw, self.config.sensor, occupied=occupied, ppm=ppm, origin=origin
+                h.centroid_3d[:2], cxy, cam_yaw, self.config.sensor, occupied=occupied, ppm=ppm, origin=origin
             )
             if q_hat <= 0.0:
                 continue
-            k = azimuth_sector(h.centroid_3d[:2], cam_xy, self.config.n_sectors)
-            dq = max(0.0, q_hat - float(h.sector_best_q[k]))
-            total += float(h.weight) * dq
-        return float(total)
+            phi = azimuth_angle(h.centroid_3d[:2], cxy)
+            all_views = h.pos_views + h.neg_views
+            rho = viewpoint_correlation(cxy, phi, all_views, self._sigma_phi_rad, self._sigma_pos_m)
+            d_nov = max(0.0, 1.0 - rho)
+            contrib = float(h.weight) * q_hat * d_nov
+            total += contrib
+            if contrib > best_contrib:
+                best_contrib = contrib
+                best_hyp_id = h.hyp_id
+        return float(total), best_hyp_id
+
+    def split_local_vs_remote_hypotheses(
+        self, robot_xy: np.ndarray, step: int
+    ) -> Tuple[Set[int], List[TargetHypothesis]]:
+        """Strict non-overlapping partition: <=3.0m -> local_verify, >3.0m -> remote_verify."""
+        local_ids: Set[int] = set()
+        remote_hyps: List[TargetHypothesis] = []
+        for h in self.eligible_suspected(step):
+            d = float(np.linalg.norm(h.centroid_3d[:2] - robot_xy))
+            if d <= self.config.hyp_local_verify_radius_m:
+                local_ids.add(h.hyp_id)
+            else:
+                remote_hyps.append(h)
+        return local_ids, remote_hyps
+
+    def generate_remote_verify_probes(
+        self,
+        remote_hyps: Sequence[TargetHypothesis],
+        occupied: np.ndarray,
+        safe_grid: SafeGrid,
+        reachable: np.ndarray,
+        clearance_m: np.ndarray,
+    ) -> List[Tuple[np.ndarray, float, np.ndarray, int]]:
+        """Sample safe remote_verify poses (>=0.55m clearance) strictly for >3.0m hypotheses."""
+        probes: List[Tuple[np.ndarray, float, np.ndarray, int]] = []
+        min_clr = float(self.config.verify_min_clearance_m)
+        for hyp in remote_hyps:
+            hxy = hyp.centroid_3d[:2]
+            all_views = hyp.pos_views + hyp.neg_views
+            taken = 0
+            for sec_i in range(self.config.n_sectors):
+                ang = -math.pi + (sec_i + 0.5) * (2.0 * math.pi / self.config.n_sectors)
+                cand_xy = hxy + 1.6 * np.array([math.cos(ang), math.sin(ang)], dtype=float)
+                cc = safe_grid.xy_to_cell(cand_xy)
+                if not (safe_grid.is_safe_cell(*cc) and reachable[cc]):
+                    continue
+                if float(clearance_m[cc]) < min_clr:
+                    continue
+                rho = viewpoint_correlation(cand_xy, ang, all_views, self._sigma_phi_rad, self._sigma_pos_m)
+                if (1.0 - rho) < 0.25:
+                    continue
+                h_rc = safe_grid.xy_to_cell(hxy)
+                if not ray_clear_of_obstacles(occupied, cc, h_rc):
+                    continue
+                aim_yaw = snap_yaw_discrete(math.atan2(hxy[1] - cand_xy[1], hxy[0] - cand_xy[0]))
+                probes.append((cand_xy, aim_yaw, cand_xy.copy(), hyp.hyp_id))
+                taken += 1
+                if taken >= 2 or len(probes) >= 4:
+                    break
+            if len(probes) >= 4:
+                break
+        return probes
+
+
+# Backward-compatible alias for tests/imports
+HypothesisManager = VerificationManager
 
 
 def evaluate_search_marginal_raycast(
@@ -514,14 +694,7 @@ def evaluate_search_marginal_raycast(
     config: SearchVerifyConfig,
     sn_remain: Optional[np.ndarray] = None,
 ) -> Tuple[float, int, int]:
-    """2D raycast computing scalar marginal search gain G_search(v) or M-SN gain.
-
-    For M-D1 / M-D2:
-        dQ_search(q | v) = max(0, Q_hat(q | v) - Q_best(q))
-        G_search(v) = sum_{q in O_t(v)} kappa_w(q) * (alpha_0 + alpha_1 * V_sem(q)) * dQ_search(q | v) * dA
-    For M-SN (simplified SpatialNav-style):
-        G_sn(v) = sum_{q in O_t(v)} kappa_w(q) * R_t(q) * Q_hat(q | v) * dA
-    """
+    """2D raycast computing scalar marginal search gain G_search(v) or M-SN gain."""
     sp = config.sensor
     size = int(occupied.shape[0])
     rx, ry = float(pose_xy[0]), float(pose_xy[1])
@@ -627,7 +800,7 @@ def evaluate_search_marginal_raycast(
 
 
 class SearchVerifyNBVPlanner:
-    """Unified planner for M-SN (spatialnav_style), M-D1 (marginal_search), M-D2 (search_verify_full)."""
+    """Unified planner for M-SN (spatialnav_style), D1-Clean (marginal_search), D2-Clean (search_verify_full)."""
 
     def __init__(
         self,
@@ -636,6 +809,19 @@ class SearchVerifyNBVPlanner:
         ppm: float = 20.0,
     ) -> None:
         self.config = config
+        self.lc = GoalLifecycleConfig(
+            goal_match_radius_m=config.lifecycle.goal_match_radius_m,
+            frontier_arrival_tol_m=config.arrival_tol_m if config.arrival_tol_m != 0.65 else config.lifecycle.frontier_arrival_tol_m,
+            pose_arrival_tol_m=config.lifecycle.pose_arrival_tol_m,
+            delta_switch=config.delta_switch if config.delta_switch != 0.15 else config.lifecycle.delta_switch,
+            min_hold_gain=config.min_hold_gain if config.min_hold_gain != 0.12 else config.lifecycle.min_hold_gain,
+            switch_cooldown_steps=config.switch_cooldown_steps if config.switch_cooldown_steps != 4 else config.lifecycle.switch_cooldown_steps,
+            max_hold_steps_without_progress=config.max_hold_steps_without_progress if config.max_hold_steps_without_progress != 22 else config.lifecycle.max_hold_steps_without_progress,
+            stall_net_disp_m=config.stall_net_disp_m if config.stall_net_disp_m != 0.25 else config.lifecycle.stall_net_disp_m,
+            suppress_cooldown_steps=config.suppress_cooldown_steps if config.suppress_cooldown_steps != 40 else config.lifecycle.suppress_cooldown_steps,
+            suppress_radius_m=config.suppress_radius_m if config.suppress_radius_m != 0.75 else config.lifecycle.suppress_radius_m,
+            escape_scan_steps=config.lifecycle.escape_scan_steps,
+        )
         self.map_size = int(map_size)
         self.ppm = float(ppm)
         self.spatial_map = SpatialBeliefMap(size=self.map_size, ppm=self.ppm, sensor=config.sensor)
@@ -646,15 +832,15 @@ class SearchVerifyNBVPlanner:
             robot_radius_m=config.robot_radius_m,
         )
         self._astar_nav = AStarLookaheadNavigator(self._astar_cfg)
-        self.hyp_mgr = HypothesisManager(config)
+        self.verify_mgr = VerificationManager(config)
+        self.hyp_mgr = self.verify_mgr  # backward-compatible attribute alias
         self.reset()
 
     def reset(self) -> None:
         self.spatial_map.reset()
         self._astar_nav.reset()
-        self.hyp_mgr.reset()
+        self.verify_mgr.reset()
 
-        # M-SN scalar observation score S_t(q) in [1, C_max]
         self._sn_score = np.ones((self.map_size, self.map_size), dtype=np.float32)
 
         # Fallback-only historical waypoints
@@ -664,48 +850,54 @@ class SearchVerifyNBVPlanner:
         self._hist_align_yaw: float = 0.0
         self._hist_align_budget: int = 0
 
-        # Active global target & Fix-4 hysteresis / stability state
-        self._active_goal_xy: Optional[np.ndarray] = None
-        self._active_probe_xy: Optional[np.ndarray] = None
-        self._active_yaw: float = 0.0
-        self._active_kind: str = "frontier"
-        self._active_set_step: int = -999
-        self._active_path_accum_m: float = 0.0
+        # Subsystem A: Unified active global goal & stash-resume state
+        self._next_goal_id: int = 1
+        self._active_goal: Optional[ActiveGoalState] = None
+        self._stashed_goal: Optional[ActiveGoalState] = None
+        self._need_pointnav_reset: bool = False
         self._prev_robot_xy: Optional[np.ndarray] = None
-        self._hold_start_xy: Optional[np.ndarray] = None
-        self._hold_start_step: int = 0
         self._suppressed: List[Tuple[np.ndarray, int]] = []
         self._recent_goals: deque = deque(maxlen=4)
+        self._escape_scan_remaining: int = 0
 
-        # Local active re-observation / verification state (<= 6 steps)
+        # Subsystem B: Local re-observation / verification state & collision memory
         self._local_active: bool = False
         self._local_kind: str = "local_reobs"
         self._local_target_xy: Optional[np.ndarray] = None
         self._local_target_yaw: float = 0.0
+        self._local_target_hyp_id: Optional[int] = None
         self._local_queue: deque = deque()
         self._local_budget_remaining: int = 0
+        self._local_last_cmd_act: Optional[int] = None
+        self._local_last_cmd_xy: Optional[np.ndarray] = None
+        self._local_last_cmd_yaw: float = 0.0
         self._last_local_end_step: int = -999
         self._local_pose_cooldowns: List[Tuple[np.ndarray, int]] = []
+        # Temporary blocked local obstacle cells: list of (world_xy, expire_step)
+        self._temp_blocked_pts: List[Tuple[np.ndarray, int]] = []
 
         # Shadow VLFM read-only audit
         self._shadow_vlfm_last_value: float = float("-inf")
         self._shadow_vlfm_last_frontier: Optional[np.ndarray] = None
 
-        # Telemetry & P0 Audit counters
+        # Disjoint online telemetry counters
         self.explore_steps: int = 0
         self.rank_diff_steps: int = 0
         self.effective_goal_change_steps: int = 0
         self.effective_change_on_rank_diff: int = 0
         self.hist_waypoint_selected_count: int = 0
         self.hist_waypoint_steps: int = 0
-        self.reobs_trigger_count: int = 0
+        self.search_reobs_trigger_count: int = 0
         self.verify_trigger_count: int = 0
-        self.reobs_steps_executed: int = 0
+        self.search_reobs_steps_executed: int = 0
+        self.verify_steps_executed: int = 0
+        self.remote_verify_steps: int = 0
         self.persistence_breaks: int = 0
         self.stall_breaks: int = 0
         self.global_switches: int = 0
         self.ping_pong_switches: int = 0
         self.abandoned_path_m: float = 0.0
+        self._active_path_accum_m: float = 0.0
         self._comp_g_search: List[float] = []
         self._comp_g_verify: List[float] = []
         self._comp_cost: List[float] = []
@@ -713,13 +905,23 @@ class SearchVerifyNBVPlanner:
         self.last_decision: Dict[str, Any] = {}
 
     @property
+    def reobs_trigger_count(self) -> int:
+        return int(self.search_reobs_trigger_count)
+
+    @property
+    def reobs_steps_executed(self) -> int:
+        return int(self.search_reobs_steps_executed)
+
+    @property
+    def _active_goal_xy(self) -> Optional[np.ndarray]:
+        return self._active_goal.anchor_xy if self._active_goal is not None else None
+
+    @property
     def sn_remain(self) -> np.ndarray:
-        """M-SN remaining exploration need R_t(q) = (C_max - S_t(q)) / (C_max - 1)."""
         return np.clip((self.config.sn_c_max - self._sn_score) / max(self.config.sn_c_max - 1.0, 1e-6), 0.0, 1.0)
 
     def set_discovered_suppression(self, centers_xy: Sequence[Sequence[float]], radius_m: float = 1.0) -> None:
-        # Fix 3: Intentional no-op on spatial map! Instance-level suppression NEVER zeroes Q_best(q).
-        return
+        return  # Instance-level suppression NEVER zeroes Q_best(q).
 
     def _extract_value_2d(self, value_map: Any) -> Optional[np.ndarray]:
         if value_map is None or not self.config.use_semantics:
@@ -731,6 +933,16 @@ class SearchVerifyNBVPlanner:
         if arr.ndim == 3:
             return np.max(arr, axis=-1) if arr.shape[-1] > 1 else arr[:, :, 0]
         return arr
+
+    def _apply_temp_blocked_to_safe_grid(self, safe_grid: SafeGrid, step: int) -> None:
+        self._temp_blocked_pts = [(p, exp) for (p, exp) in self._temp_blocked_pts if exp > step]
+        rad = max(2, int(round(0.20 * safe_grid.ppm)))
+        for p, _ in self._temp_blocked_pts:
+            ci, cj = safe_grid.xy_to_cell(p)
+            r0, r1 = max(0, ci - rad), min(safe_grid.size, ci + rad + 1)
+            c0, c1 = max(0, cj - rad), min(safe_grid.size, cj + rad + 1)
+            if r0 < r1 and c0 < c1:
+                safe_grid.safe[r0:r1, c0:c1] = False
 
     def update_from_observation(
         self,
@@ -758,11 +970,9 @@ class SearchVerifyNBVPlanner:
             origin=origin,
         )
 
-        # Update M-SN scalar count/score S_t(q) in [1, C_max]
         if self.config.is_spatialnav_style:
             self._update_sn_score(robot_xy, heading, occ, exp, origin, sensor_params)
 
-        # Fallback-only historical waypoint recording (Appendix A.4)
         if step is not None and not target_detected:
             self._maybe_add_historical_waypoint(
                 np.asarray(robot_xy, float).reshape(2), float(heading), int(step), c_view, obstacle_map
@@ -810,7 +1020,6 @@ class SearchVerifyNBVPlanner:
             -0.5 * (vy / max(sp.sigma_r_m, 1e-6)) ** 2
             - 0.5 * ((vx - sp.optimal_range_m) / max(sp.sigma_a_m, 1e-6)) ** 2
         ).astype(np.float32)
-        # Diminishing returns: increment proportional to remaining headroom
         cur = self._sn_score[vr, vc]
         headroom = np.maximum(0.0, self.config.sn_c_max - cur) / max(self.config.sn_c_max - 1.0, 1e-6)
         self._sn_score[vr, vc] = np.minimum(self.config.sn_c_max, cur + q_val * (0.5 + 0.5 * headroom))
@@ -847,11 +1056,7 @@ class SearchVerifyNBVPlanner:
         accepted_clouds: Sequence[Tuple[np.ndarray, float]],
         weak_centroids: Sequence[Tuple[np.ndarray, float, str]] = (),
     ) -> List[Tuple[np.ndarray, float]]:
-        """M-D2 two-tier clue ingestion + negative-view update.
-
-        Returns list of ``(confirmed_centroid_3d, conf)`` newly confirmed on this step
-        to register into MultiTargetSearchWrapper.
-        """
+        """M-D2 two-tier clue ingestion + negative-view update (never called in M-D1 / M-SN)."""
         if not self.config.use_verify:
             return []
         occ = np.asarray(getattr(obstacle_map, "_map"), dtype=bool)
@@ -866,7 +1071,7 @@ class SearchVerifyNBVPlanner:
                 pts = pts[np.all(np.isfinite(pts), axis=1)]
                 if len(pts) > 0:
                     c3 = np.median(pts, axis=0)
-                    hyp, is_conf = self.hyp_mgr.ingest_clue(
+                    hyp, is_conf = self.verify_mgr.ingest_clue(
                         c3, float(conf), cam_xy, cam_yaw, int(step),
                         is_high_tier=True, occupied=occ, ppm=self.ppm, origin=origin, source="rgb"
                     )
@@ -874,22 +1079,29 @@ class SearchVerifyNBVPlanner:
                         newly_confirmed.append((hyp.centroid_3d.copy(), float(hyp.max_conf)))
 
         for c3, conf, src in weak_centroids:
-            hyp, is_conf = self.hyp_mgr.ingest_clue(
+            hyp, is_conf = self.verify_mgr.ingest_clue(
                 c3, float(conf), cam_xy, cam_yaw, int(step),
                 is_high_tier=False, occupied=occ, ppm=self.ppm, origin=origin, source=src
             )
             if is_conf:
                 newly_confirmed.append((hyp.centroid_3d.copy(), float(hyp.max_conf)))
 
-        self.hyp_mgr.update_negative_observations(cam_xy, cam_yaw, int(step), occ, self.ppm, origin)
+        self.verify_mgr.update_negative_observations(cam_xy, cam_yaw, int(step), occ, self.ppm, origin)
+
+        # Subsystem B: Immediate early termination of local_verify queue if target hyp resolved
+        if self._local_active and self._local_kind == "local_verify":
+            h_tgt = self.verify_mgr.get_hypothesis(self._local_target_hyp_id)
+            if h_tgt is None or h_tgt.status != "SUSPECTED":
+                self._finish_local_maneuver(int(step))
+
         return newly_confirmed
 
     def _is_suppressed(self, xy: np.ndarray, step: int) -> bool:
         self._suppressed = [(p, e) for (p, e) in self._suppressed if e > step]
-        return any(float(np.linalg.norm(xy - p)) <= self.config.suppress_radius_m for p, _ in self._suppressed)
+        return any(float(np.linalg.norm(xy - p)) <= self.lc.suppress_radius_m for p, _ in self._suppressed)
 
     def _suppress(self, xy: np.ndarray, step: int) -> None:
-        self._suppressed.append((xy.copy(), int(step) + self.config.suppress_cooldown_steps))
+        self._suppressed.append((xy.copy(), int(step) + self.lc.suppress_cooldown_steps))
 
     def _is_local_pose_cooled(self, xy: np.ndarray, step: int) -> bool:
         self._local_pose_cooldowns = [(p, e) for (p, e) in self._local_pose_cooldowns if e > step]
@@ -897,6 +1109,16 @@ class SearchVerifyNBVPlanner:
             float(np.linalg.norm(xy - p)) <= self.config.local_pose_cooldown_radius_m
             for p, _ in self._local_pose_cooldowns
         )
+
+    def _finish_local_maneuver(self, step: int) -> None:
+        self._local_active = False
+        self._local_queue.clear()
+        self._local_budget_remaining = 0
+        self._local_target_hyp_id = None
+        self._local_last_cmd_act = None
+        self._local_last_cmd_xy = None
+        self._last_local_end_step = int(step)
+        self._need_pointnav_reset = True
 
     def _shadow_vlfm_frontier(self, frontiers: np.ndarray, value_map: Any) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         if value_map is None or len(frontiers) == 0:
@@ -933,17 +1155,20 @@ class SearchVerifyNBVPlanner:
         ppm: float,
         origin: int,
         sn_rem: Optional[np.ndarray],
-    ) -> Tuple[float, float, float, int, int]:
+        step: Optional[int] = None,
+        allowed_hyp_ids: Optional[Set[int]] = None,
+    ) -> Tuple[float, float, float, int, int, Optional[int]]:
         g_search, n_k, n_u = evaluate_search_marginal_raycast(
             pose_xy, yaw, occupied, explored, q_best, val_2d, ppm, origin, self.config, sn_remain=sn_rem
         )
-        g_verify = (
-            self.hyp_mgr.evaluate_verify_gain(pose_xy, yaw, occupied=occupied, ppm=ppm, origin=origin)
-            if self.config.use_verify
-            else 0.0
-        )
+        if self.config.use_verify and (allowed_hyp_ids is None or len(allowed_hyp_ids) > 0):
+            g_verify, best_hid = self.verify_mgr.evaluate_verify_gain(
+                pose_xy, yaw, occupied=occupied, ppm=ppm, origin=origin, step=step, allowed_hyp_ids=allowed_hyp_ids
+            )
+        else:
+            g_verify, best_hid = 0.0, None
         score = g_search + self.config.lambda_v * g_verify - cost_term
-        return float(score), float(g_search), float(g_verify), n_k, n_u
+        return float(score), float(g_search), float(g_verify), n_k, n_u, best_hid
 
     def _sample_discrete_local_candidates(
         self,
@@ -955,12 +1180,16 @@ class SearchVerifyNBVPlanner:
         q_best: np.ndarray,
         val_2d: Optional[np.ndarray],
         sn_rem: Optional[np.ndarray],
-    ) -> List[ViewpointCandidate]:
+        clearance_m: np.ndarray,
+        step: int,
+        local_hyp_ids: Set[int],
+    ) -> List[Tuple[ViewpointCandidate, Optional[int]]]:
         """Sample discrete terminal poses reachable in <= 6 Habitat actions."""
         max_k = int(self.config.local_max_actions)
         fwd = float(self.config.forward_step_m)
         dtheta = math.radians(self.config.turn_angle_deg)
         ppm, origin = safe_grid.ppm, safe_grid.origin
+        min_ver_clr = float(self.config.verify_min_clearance_m)
 
         start_xy = np.asarray(robot_xy, dtype=float).reshape(2)
         start_h = float(heading)
@@ -1019,28 +1248,48 @@ class SearchVerifyNBVPlanner:
         else:
             eval_states = terminal_states
 
-        cands: List[ViewpointCandidate] = []
+        cands: List[Tuple[ViewpointCandidate, Optional[int]]] = []
         for p_xy, yaw, acts in eval_states:
             cost_term = float(len(acts)) * self.config.lambda_local_action
-            score, g_s, g_v, n_k, n_u = self._score_viewpoint(
-                p_xy, yaw, cost_term, occupied, explored, q_best, val_2d, ppm, origin, sn_rem
+            score, g_s, g_v, n_k, n_u, best_hid = self._score_viewpoint(
+                p_xy, yaw, cost_term, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
+                step=step, allowed_hyp_ids=local_hyp_ids,
             )
-            cands.append(
+            pcell = safe_grid.xy_to_cell(p_xy)
+            has_ver_clr = (
+                clearance_m.size > 0
+                and safe_grid.in_bounds(*pcell)
+                and float(clearance_m[pcell]) >= min_ver_clr
+            )
+            is_ver = bool(
+                self.config.use_verify
+                and len(local_hyp_ids) > 0
+                and best_hid is not None
+                and g_v >= self.config.local_verify_min_gain
+                and has_ver_clr
+            )
+            if not is_ver:
+                # Strict non-overlapping: do not let verify gain leak into local_reobs score
+                score = g_s - cost_term
+                g_v = 0.0
+                best_hid = None
+            cands.append((
                 ViewpointCandidate(
-                    kind="local_verify" if (self.config.use_verify and g_v >= self.config.local_verify_min_gain) else "local_reobs",
+                    kind="local_verify" if is_ver else "local_reobs",
                     pose_xy=p_xy.copy(),
                     yaw=float(yaw),
                     goal_xy=p_xy.copy(),
                     cost_m=float(len(acts)),
-                    j_tar=g_v,  # store G_verify here
-                    j_unc=g_s,  # store G_search here
+                    j_tar=g_v,
+                    j_unc=g_s,
                     score=score,
                     actions=acts,
                     n_known_cells=n_k,
                     n_unknown_hits=n_u,
-                )
-            )
-        cands.sort(key=lambda c: c.score, reverse=True)
+                ),
+                best_hid,
+            ))
+        cands.sort(key=lambda item: item[0].score, reverse=True)
         return cands
 
     def _step_local_exec(
@@ -1048,9 +1297,30 @@ class SearchVerifyNBVPlanner:
     ) -> Optional[Tuple[int, Dict[str, Any]]]:
         if not self._local_active:
             return None
+
+        # Subsystem B: Abort immediately on physical collision (<0.05 m displacement after MOVE_FORWARD)
+        if (
+            self._local_last_cmd_act == MOVE_FORWARD
+            and self._local_last_cmd_xy is not None
+            and float(np.linalg.norm(robot_xy - self._local_last_cmd_xy)) < self.config.collision_disp_thresh_m
+        ):
+            blocked_xy = self._local_last_cmd_xy + self.config.forward_step_m * np.array(
+                [math.cos(self._local_last_cmd_yaw), math.sin(self._local_last_cmd_yaw)], dtype=float
+            )
+            self._temp_blocked_pts.append((blocked_xy, int(step) + self.config.temp_block_ttl_steps))
+            self._local_pose_cooldowns.append((robot_xy.copy(), int(step) + self.config.local_pose_cooldown_steps))
+            self._finish_local_maneuver(step)
+            return None
+
+        # Subsystem B: Abort immediately if local_verify target hypothesis is already resolved
+        if self._local_kind == "local_verify":
+            h_tgt = self.verify_mgr.get_hypothesis(self._local_target_hyp_id)
+            if h_tgt is None or h_tgt.status != "SUSPECTED":
+                self._finish_local_maneuver(step)
+                return None
+
         if self._local_budget_remaining <= 0:
-            self._local_active = False
-            self._last_local_end_step = int(step)
+            self._finish_local_maneuver(step)
             return None
 
         next_act: Optional[int] = None
@@ -1066,11 +1336,9 @@ class SearchVerifyNBVPlanner:
                 ):
                     next_act = MOVE_FORWARD
                 else:
-                    self._local_queue.clear()
-                    turn_act, _ = self._astar_nav.align_heading(self._local_target_yaw, current_yaw=heading)
-                    if turn_act is not None:
-                        next_act = int(turn_act)
-                        reason = f"{self._local_kind}_align_fallback"
+                    # Blocked mid-maneuver on safe_grid: abort cleanly instead of blind turning at wrong pose
+                    self._finish_local_maneuver(step)
+                    return None
             else:
                 next_act = cand_act
         else:
@@ -1080,15 +1348,20 @@ class SearchVerifyNBVPlanner:
                 reason = f"{self._local_kind}_align"
 
         if next_act is None:
-            self._local_active = False
-            self._last_local_end_step = int(step)
+            self._finish_local_maneuver(step)
             return None
 
         self._local_budget_remaining -= 1
-        self.reobs_steps_executed += 1
+        self._local_last_cmd_act = int(next_act)
+        self._local_last_cmd_xy = robot_xy.copy()
+        self._local_last_cmd_yaw = float(heading)
+        if self._local_kind == "local_verify":
+            self.verify_steps_executed += 1
+        else:
+            self.search_reobs_steps_executed += 1
+
         if self._local_budget_remaining <= 0:
-            self._local_active = False
-            self._last_local_end_step = int(step)
+            self._finish_local_maneuver(step)
 
         info = {
             "step": int(step),
@@ -1114,7 +1387,7 @@ class SearchVerifyNBVPlanner:
         self.explore_steps += 1
         rxy = np.asarray(robot_xy, dtype=float).reshape(2)
         h = float(heading)
-        if self._prev_robot_xy is not None and self._active_goal_xy is not None:
+        if self._prev_robot_xy is not None and self._active_goal is not None:
             self._active_path_accum_m += float(np.linalg.norm(rxy - self._prev_robot_xy))
         self._prev_robot_xy = rxy.copy()
 
@@ -1122,14 +1395,31 @@ class SearchVerifyNBVPlanner:
         occupied = np.asarray(getattr(obstacle_map, "_map"), dtype=bool)
         explored = np.asarray(getattr(obstacle_map, "explored_area"), dtype=bool)
         safe_grid = build_safe_grid(obstacle_map, self._astar_cfg)
+        self._apply_temp_blocked_to_safe_grid(safe_grid, step)
         ppm, origin = safe_grid.ppm, safe_grid.origin
-        q_best = self.spatial_map.b_sp  # historical best quality Q_t^best(q) in [0, 1]
+        q_best = self.spatial_map.b_sp
         val_2d = self._extract_value_2d(value_map)
         sn_rem = self.sn_remain if self.config.is_spatialnav_style else None
+        clearance_m = compute_clearance_map_m(occupied, ppm) if self.config.use_verify else np.empty((0, 0), dtype=np.float32)
 
         vlfm_top1, vlfm_persisted = self._shadow_vlfm_frontier(frs, value_map)
 
-        # 0) Fallback historical arrival heading alignment
+        # 0) Bounded local escape scan (when all frontiers are suppressed/unreachable)
+        if self._escape_scan_remaining > 0:
+            self._escape_scan_remaining -= 1
+            self._need_pointnav_reset = True
+            info = {
+                "step": int(step),
+                "mode": self.config.exploration_mode,
+                "decision": "escape_scan",
+                "reason": "all_frontiers_suppressed_escape",
+                "action": int(TURN_LEFT),
+                "remaining": int(self._escape_scan_remaining),
+            }
+            self.last_decision = info
+            return "local_reobs", int(TURN_LEFT), None, info
+
+        # 0b) Fallback historical arrival heading alignment
         if self._hist_align_active:
             if self._hist_align_budget > 0:
                 turn_act, _ = self._astar_nav.align_heading(self._hist_align_yaw, current_yaw=h)
@@ -1143,20 +1433,20 @@ class SearchVerifyNBVPlanner:
                     self.last_decision = info
                     return "local_reobs", int(turn_act), None, info
             self._hist_align_active = False
+            self._need_pointnav_reset = True
 
         if (
-            self._active_kind == "historical"
-            and self._active_goal_xy is not None
-            and float(np.linalg.norm(rxy - self._active_goal_xy)) <= self.config.arrival_tol_m
+            self._active_goal is not None
+            and self._active_goal.kind == "historical"
+            and float(np.linalg.norm(rxy - self._active_goal.anchor_xy)) <= self.lc.pose_arrival_tol_m
         ):
-            arrived_xy = self._active_goal_xy.copy()
-            target_yaw = float(self._active_yaw)
+            arrived_xy = self._active_goal.anchor_xy.copy()
+            target_yaw = float(self._active_goal.yaw)
             self._suppress(arrived_xy, step)
             self.historical_waypoints = [
                 hw for hw in self.historical_waypoints if float(np.linalg.norm(hw.pose_xy - arrived_xy)) > 0.75
             ]
-            self._active_goal_xy = None
-            self._active_probe_xy = None
+            self._active_goal = None
             self._active_path_accum_m = 0.0
             turn_act, _ = self._astar_nav.align_heading(target_yaw, current_yaw=h)
             if turn_act is not None:
@@ -1171,7 +1461,7 @@ class SearchVerifyNBVPlanner:
                 self.last_decision = info
                 return "local_reobs", int(turn_act), None, info
 
-        # 1) Continue active local re-obs / verification (strictly <= 6 steps)
+        # 1) Continue active local re-obs / verification (strictly <= 6 steps, with early termination)
         if self._local_active:
             res = self._step_local_exec(rxy, h, safe_grid, step)
             if res is not None:
@@ -1190,36 +1480,28 @@ class SearchVerifyNBVPlanner:
         start_lbl = int(labels[start_cell]) if safe_grid.in_bounds(*start_cell) else 0
         reachable = (labels == start_lbl) if start_lbl > 0 else safe_grid.safe.copy()
 
-        # 3) Global frontier probes (and M-D2 verification approach poses for distant suspected hypotheses)
+        # 3) Partition suspected hypotheses strictly: <=3.0m -> local_verify, >3.0m -> remote_verify
+        local_hyp_ids: Set[int] = set()
+        remote_hyps: List[TargetHypothesis] = []
+        if self.config.use_verify:
+            local_hyp_ids, remote_hyps = self.verify_mgr.split_local_vs_remote_hypotheses(rxy, step)
+
+        # Global frontier probes + remote_verify probes
         raw_probes = generate_frontier_probes(frs, rxy, occupied, explored, safe_grid, reachable, self.config)
         probe_cells = [safe_grid.xy_to_cell(p_xy) for (p_xy, _, _, _) in raw_probes]
 
-        # In M-D2, also add safe observation poses around any suspected hypothesis > 3.5m away (so global search can verify distant clues!)
-        verify_global_probes: List[Tuple[np.ndarray, float, np.ndarray]] = []
-        if self.config.use_verify:
-            for hyp in self.hyp_mgr.suspected():
-                hxy = hyp.centroid_3d[:2]
-                # Sample up to 2 safe poses at ~1.6m around hyp in unobserved sectors
-                for sec_i in range(self.config.n_sectors):
-                    if float(hyp.sector_best_q[sec_i]) >= self.config.hyp_confirm_quality:
-                        continue
-                    ang = -math.pi + (sec_i + 0.5) * (2.0 * math.pi / self.config.n_sectors)
-                    cand_xy = hxy + 1.6 * np.array([math.cos(ang), math.sin(ang)], dtype=float)
-                    cc = safe_grid.xy_to_cell(cand_xy)
-                    if not (safe_grid.is_safe_cell(*cc) and reachable[cc]):
-                        continue
-                    h_rc = safe_grid.xy_to_cell(hxy)
-                    if not ray_clear_of_obstacles(occupied, cc, h_rc):
-                        continue
-                    aim_yaw = snap_yaw_discrete(math.atan2(hxy[1] - cand_xy[1], hxy[0] - cand_xy[0]))
-                    verify_global_probes.append((cand_xy, aim_yaw, cand_xy.copy()))
-                    probe_cells.append(cc)
-                    if len(verify_global_probes) >= 4:
-                        break
+        remote_verify_probes: List[Tuple[np.ndarray, float, np.ndarray, int]] = []
+        if self.config.use_verify and remote_hyps:
+            remote_verify_probes = self.verify_mgr.generate_remote_verify_probes(
+                remote_hyps, occupied, safe_grid, reachable, clearance_m
+            )
+            for p_xy, _, _, _ in remote_verify_probes:
+                probe_cells.append(safe_grid.xy_to_cell(p_xy))
 
         costs_map = multi_target_astar_costs_m(safe_grid, start_cell, probe_cells)
+        remote_hyp_ids = {h_r.hyp_id for h_r in remote_hyps}
 
-        frontier_cands: List[ViewpointCandidate] = []
+        frontier_cands: List[Tuple[ViewpointCandidate, Optional[int]]] = []
         for p_xy, yaw, f_xy, f_idx in raw_probes:
             if self._is_suppressed(f_xy, step):
                 continue
@@ -1227,14 +1509,15 @@ class SearchVerifyNBVPlanner:
             c_m = costs_map.get(pcell)
             if c_m is None:
                 continue
-            score, g_s, g_v, n_k, n_u = self._score_viewpoint(
-                p_xy, yaw, self.config.lambda_cost * c_m, occupied, explored, q_best, val_2d, ppm, origin, sn_rem
+            score, g_s, g_v, n_k, n_u, _ = self._score_viewpoint(
+                p_xy, yaw, self.config.lambda_cost * c_m, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
+                step=step, allowed_hyp_ids=remote_hyp_ids if self.config.use_verify else set(),
             )
             self._comp_g_search.append(g_s)
             self._comp_g_verify.append(self.config.lambda_v * g_v)
             self._comp_cost.append(self.config.lambda_cost * c_m)
             self._comp_score.append(score)
-            frontier_cands.append(
+            frontier_cands.append((
                 ViewpointCandidate(
                     kind="frontier",
                     pose_xy=p_xy,
@@ -1247,24 +1530,26 @@ class SearchVerifyNBVPlanner:
                     n_known_cells=n_k,
                     n_unknown_hits=n_u,
                     frontier_idx=f_idx,
-                )
-            )
+                ),
+                None,
+            ))
 
-        for p_xy, yaw, g_xy in verify_global_probes:
+        for p_xy, yaw, g_xy, hid in remote_verify_probes:
             if self._is_suppressed(g_xy, step):
                 continue
             pcell = safe_grid.xy_to_cell(p_xy)
             c_m = costs_map.get(pcell)
             if c_m is None:
                 continue
-            score, g_s, g_v, n_k, n_u = self._score_viewpoint(
-                p_xy, yaw, self.config.lambda_cost * c_m, occupied, explored, q_best, val_2d, ppm, origin, sn_rem
+            score, g_s, g_v, n_k, n_u, _ = self._score_viewpoint(
+                p_xy, yaw, self.config.lambda_cost * c_m, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
+                step=step, allowed_hyp_ids={hid},
             )
             if g_v <= 0.05:
                 continue
-            frontier_cands.append(
+            frontier_cands.append((
                 ViewpointCandidate(
-                    kind="verify_global",
+                    kind="remote_verify",
                     pose_xy=p_xy,
                     yaw=yaw,
                     goal_xy=g_xy,
@@ -1274,12 +1559,13 @@ class SearchVerifyNBVPlanner:
                     score=score,
                     n_known_cells=n_k,
                     n_unknown_hits=n_u,
-                )
-            )
+                ),
+                hid,
+            ))
 
-        global_cands: List[ViewpointCandidate] = list(frontier_cands)
+        global_cands: List[Tuple[ViewpointCandidate, Optional[int]]] = list(frontier_cands)
 
-        # Historical waypoints strictly fallback-only when NO valid frontier probes exist
+        # Fallback-only historical waypoints when NO valid frontier/remote_verify probes exist
         if len(frontier_cands) == 0 and self.historical_waypoints:
             h_cells = []
             h_entries = []
@@ -1298,10 +1584,11 @@ class SearchVerifyNBVPlanner:
                     c_m = h_costs.get(safe_grid.xy_to_cell(h_xy))
                     if c_m is None:
                         continue
-                    score, g_s, g_v, n_k, n_u = self._score_viewpoint(
-                        h_xy, h_yaw, self.config.lambda_cost * c_m, occupied, explored, q_best, val_2d, ppm, origin, sn_rem
+                    score, g_s, g_v, n_k, n_u, _ = self._score_viewpoint(
+                        h_xy, h_yaw, self.config.lambda_cost * c_m, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
+                        step=step, allowed_hyp_ids=set(),
                     )
-                    global_cands.append(
+                    global_cands.append((
                         ViewpointCandidate(
                             kind="historical",
                             pose_xy=h_xy.copy(),
@@ -1313,75 +1600,114 @@ class SearchVerifyNBVPlanner:
                             score=score,
                             n_known_cells=n_k,
                             n_unknown_hits=n_u,
-                        )
-                    )
+                        ),
+                        None,
+                    ))
 
-        global_cands.sort(key=lambda c: c.score, reverse=True)
+        global_cands.sort(key=lambda item: item[0].score, reverse=True)
+
+        # Subsystem A: Stall-safe emergency fallback — NEVER pick a suppressed frontier!
         if not global_cands:
-            if len(frs) == 0:
-                info = {"step": int(step), "mode": self.config.exploration_mode, "decision": "no_candidates_stop"}
+            unsuppressed_frs = [
+                (i, frs[i]) for i in range(len(frs)) if not self._is_suppressed(frs[i], step)
+            ]
+            if unsuppressed_frs:
+                best_i, fb_xy = min(unsuppressed_frs, key=lambda pair: float(np.linalg.norm(pair[1] - rxy)))
+                global_cands.append((
+                    ViewpointCandidate(
+                        kind="frontier",
+                        pose_xy=fb_xy.copy(),
+                        yaw=snap_yaw_discrete(math.atan2(fb_xy[1] - rxy[1], fb_xy[0] - rxy[0])),
+                        goal_xy=fb_xy.copy(),
+                        cost_m=float(np.linalg.norm(fb_xy - rxy)),
+                        score=0.0,
+                        frontier_idx=best_i,
+                    ),
+                    None,
+                ))
+            else:
+                # All frontiers suppressed or empty -> bounded escape scan & reset stall state
+                self._active_goal = None
+                self._stashed_goal = None
+                self._active_path_accum_m = 0.0
+                self._need_pointnav_reset = True
+                if len(frs) == 0:
+                    info = {"step": int(step), "mode": self.config.exploration_mode, "decision": "no_candidates_stop"}
+                    self.last_decision = info
+                    return "stop", 0, None, info
+                self._escape_scan_remaining = max(0, self.lc.escape_scan_steps - 1)
+                info = {
+                    "step": int(step),
+                    "mode": self.config.exploration_mode,
+                    "decision": "escape_scan",
+                    "reason": "all_frontiers_suppressed_escape",
+                    "action": int(TURN_LEFT),
+                    "remaining": int(self._escape_scan_remaining),
+                }
                 self.last_decision = info
-                return "stop", 0, None, info
-            dists = np.linalg.norm(frs - rxy[None, :], axis=1)
-            bi = int(np.argmin(dists))
-            fb_xy = frs[bi].copy()
-            global_cands.append(
-                ViewpointCandidate(
-                    kind="frontier",
-                    pose_xy=fb_xy,
-                    yaw=snap_yaw_discrete(math.atan2(fb_xy[1] - rxy[1], fb_xy[0] - rxy[0])),
-                    goal_xy=fb_xy,
-                    cost_m=float(dists[bi]),
-                    score=0.0,
-                    frontier_idx=bi,
-                )
-            )
+                return "local_reobs", int(TURN_LEFT), None, info
 
-        best_global = global_cands[0]
+        best_global, best_global_hid = global_cands[0]
 
-        # 4) Bounded <= 6-step Local Active Verification (M-D2 priority) OR Local Re-observation (M-SN/M-D1/M-D2)
-        has_near_sus = self.config.use_verify and any(
-            float(np.linalg.norm(hyp.centroid_3d[:2] - rxy)) <= self.config.hyp_local_verify_radius_m
-            for hyp in self.hyp_mgr.suspected()
-        )
-        cd_needed = self.config.local_verify_cooldown_steps if has_near_sus else self.config.local_cooldown_steps
+        # 4) Bounded <= 6-step Local Verification (M-D2, <=3.0m) OR Local Re-observation
+        has_local_sus = self.config.use_verify and len(local_hyp_ids) > 0
+        cd_needed = self.config.local_verify_cooldown_steps if has_local_sus else self.config.local_cooldown_steps
+        # Subsystem B: NO cooldown exemption for has_local_sus — both respect pose cooldowns!
         can_try_local = (
             step >= self.config.local_min_step
             and (step - self._last_local_end_step) >= cd_needed
-            and (has_near_sus or not self._is_local_pose_cooled(rxy, step))
+            and not self._is_local_pose_cooled(rxy, step)
         )
 
         best_local: Optional[ViewpointCandidate] = None
+        best_local_hid: Optional[int] = None
         if can_try_local:
             local_cands = self._sample_discrete_local_candidates(
-                rxy, h, safe_grid, occupied, explored, q_best, val_2d, sn_rem
+                rxy, h, safe_grid, occupied, explored, q_best, val_2d, sn_rem, clearance_m, step, local_hyp_ids
             )
             if local_cands:
-                top_loc = local_cands[0]
-                if has_near_sus and top_loc.j_tar >= self.config.local_verify_min_gain and len(top_loc.actions) > 0:
-                    best_local = top_loc
-                elif not has_near_sus and len(top_loc.actions) > 0:
+                top_loc, top_hid = local_cands[0]
+                if top_loc.kind == "local_verify" and len(top_loc.actions) > 0:
+                    best_local, best_local_hid = top_loc, top_hid
+                elif top_loc.kind == "local_reobs" and not has_local_sus and len(top_loc.actions) > 0:
                     min_g = self.config.local_sn_min_gain if self.config.is_spatialnav_style else self.config.local_search_min_gain
                     if (
                         top_loc.j_unc >= min_g
                         and top_loc.score >= self.config.local_rel_score_ratio * max(0.0, best_global.score)
                     ):
-                        best_local = top_loc
+                        best_local, best_local_hid = top_loc, None
 
         if best_local is not None:
             is_verify = best_local.kind == "local_verify"
-            self.reobs_trigger_count += 1
             if is_verify:
                 self.verify_trigger_count += 1
+                self.verify_mgr.record_verify_attempt(best_local_hid, step)
+            else:
+                self.search_reobs_trigger_count += 1
             self.persistence_breaks += 1
-            if not is_verify:
-                self._local_pose_cooldowns.append((rxy.copy(), int(step) + self.config.local_pose_cooldown_steps))
+            # Always record pose cooldown (both local_reobs and local_verify)
+            self._local_pose_cooldowns.append((rxy.copy(), int(step) + self.config.local_pose_cooldown_steps))
+            # Subsystem A: Stash active global frontier before launching local maneuver
+            if self._active_goal is not None and self._active_goal.kind == "frontier":
+                self._stashed_goal = ActiveGoalState(
+                    goal_id=self._active_goal.goal_id,
+                    kind=self._active_goal.kind,
+                    anchor_xy=self._active_goal.anchor_xy.copy(),
+                    probe_xy=self._active_goal.probe_xy.copy(),
+                    yaw=self._active_goal.yaw,
+                    set_step=self._active_goal.set_step,
+                    hold_start_xy=rxy.copy(),
+                    hold_start_step=int(step),
+                )
             self._local_active = True
             self._local_kind = best_local.kind
             self._local_target_xy = best_local.pose_xy.copy()
             self._local_target_yaw = float(best_local.yaw)
+            self._local_target_hyp_id = best_local_hid
             self._local_queue = deque(best_local.actions[: self.config.local_max_actions])
             self._local_budget_remaining = min(self.config.local_max_actions, len(self._local_queue))
+            self._local_last_cmd_act = None
+            self._local_last_cmd_xy = None
             res = self._step_local_exec(rxy, h, safe_grid, step)
             if res is not None:
                 act, info = res
@@ -1396,86 +1722,136 @@ class SearchVerifyNBVPlanner:
                 self.last_decision = info
                 return "local_reobs", act, None, info
 
-        # 5) Fix 4: Explicit Score-Margin Switching Hysteresis J(v_new) - J(v_curr) > delta_switch
+        # 5) Subsystem A: Preserve & Resume stashed global frontier after local maneuver
         chosen = best_global
+        chosen_hid = best_global_hid
         reason = "best_overall"
+        commit_switch = self._active_goal is None
         abandoned_now = False
 
-        if self._active_goal_xy is not None:
-            ref_pt = self._active_probe_xy if self._active_probe_xy is not None else self._active_goal_xy
-            dist_to_active = float(np.linalg.norm(rxy - ref_pt))
+        if self._stashed_goal is not None:
+            stashed = self._stashed_goal
+            self._stashed_goal = None
+            matched_stash: Optional[Tuple[ViewpointCandidate, Optional[int]]] = None
+            best_d = float("inf")
+            for cand, hid in global_cands:
+                if cand.kind != "frontier":
+                    continue
+                d = float(np.linalg.norm(cand.goal_xy - stashed.anchor_xy))
+                if d <= self.lc.goal_match_radius_m and d < best_d:
+                    best_d = d
+                    matched_stash = (cand, hid)
+            if matched_stash is not None:
+                rem_g = matched_stash[0].j_unc + self.config.lambda_v * matched_stash[0].j_tar
+                if rem_g >= self.lc.min_hold_gain:
+                    chosen, chosen_hid = matched_stash
+                    reason = "resume_stashed_goal"
+                    commit_switch = False
+                    self._active_goal = ActiveGoalState(
+                        goal_id=stashed.goal_id,
+                        kind="frontier",
+                        anchor_xy=stashed.anchor_xy.copy(),
+                        probe_xy=chosen.pose_xy.copy(),
+                        yaw=float(chosen.yaw),
+                        set_step=stashed.set_step,
+                        hold_start_xy=rxy.copy(),
+                        hold_start_step=int(step),
+                    )
+
+        # 6) Unified Global Goal Lifecycle (single source of truth thresholds)
+        if reason != "resume_stashed_goal" and self._active_goal is not None:
+            ag = self._active_goal
+            # Arrival strictly against stable anchor_xy (NEVER receding probe_xy!)
+            arr_tol = self.lc.frontier_arrival_tol_m if ag.kind == "frontier" else self.lc.pose_arrival_tol_m
+            dist_to_anchor = float(np.linalg.norm(rxy - ag.anchor_xy))
             stalled = (
-                self._hold_start_xy is not None
-                and (step - self._hold_start_step) >= self.config.max_hold_steps_without_progress
-                and float(np.linalg.norm(rxy - self._hold_start_xy)) < self.config.stall_net_disp_m
+                (step - ag.hold_start_step) >= self.lc.max_hold_steps_without_progress
+                and float(np.linalg.norm(rxy - ag.hold_start_xy)) < self.lc.stall_net_disp_m
             )
-            if dist_to_active <= self.config.arrival_tol_m:
-                self._suppress(self._active_goal_xy, step)
+            if dist_to_anchor <= arr_tol:
+                self._suppress(ag.anchor_xy, step)
                 self.persistence_breaks += 1
                 reason = "arrived_switch"
+                commit_switch = True
             elif stalled:
-                self._suppress(self._active_goal_xy, step)
+                self._suppress(ag.anchor_xy, step)
                 self.stall_breaks += 1
                 self.persistence_breaks += 1
                 reason = "stall_switch"
+                commit_switch = True
                 abandoned_now = True
             else:
-                matched_active: Optional[ViewpointCandidate] = None
-                for c in global_cands:
-                    if float(np.linalg.norm(c.goal_xy - self._active_goal_xy)) <= 1.0:
-                        matched_active = c
-                        break
-                if matched_active is None:
+                # Match closest candidate within unified goal_match_radius_m (0.85 m)
+                matched_pair: Optional[Tuple[ViewpointCandidate, Optional[int]]] = None
+                best_d = float("inf")
+                for cand, hid in global_cands:
+                    if cand.kind != ag.kind:
+                        continue
+                    d = float(np.linalg.norm(cand.goal_xy - ag.anchor_xy))
+                    if d <= self.lc.goal_match_radius_m and d < best_d:
+                        best_d = d
+                        matched_pair = (cand, hid)
+
+                if matched_pair is None:
                     self.persistence_breaks += 1
                     reason = "active_vanished_switch"
+                    commit_switch = True
                 else:
-                    rem_gain = matched_active.j_unc + self.config.lambda_v * matched_active.j_tar
-                    cooled = (step - self._active_set_step) >= self.config.switch_cooldown_steps
-                    if rem_gain < self.config.min_hold_gain:
+                    matched_cand, matched_hid = matched_pair
+                    rem_gain = matched_cand.j_unc + self.config.lambda_v * matched_cand.j_tar
+                    cooled = (step - ag.set_step) >= self.lc.switch_cooldown_steps
+                    if rem_gain < self.lc.min_hold_gain:
                         self.persistence_breaks += 1
                         reason = "low_gain_switch"
-                    elif cooled and (best_global.score - matched_active.score) > self.config.delta_switch:
+                        commit_switch = True
+                    elif cooled and (best_global.score - matched_cand.score) > self.lc.delta_switch:
                         self.persistence_breaks += 1
                         reason = "hysteresis_margin_switch"
+                        commit_switch = True
                         abandoned_now = True
                     else:
-                        chosen = matched_active
+                        chosen, chosen_hid = matched_cand, matched_hid
                         reason = "hold_hysteresis"
+                        commit_switch = False
 
-        switched_goal = (
-            self._active_goal_xy is None
-            or float(np.linalg.norm(chosen.goal_xy - self._active_goal_xy)) > 0.75
-        )
-        if switched_goal:
-            if self._active_goal_xy is not None:
+        if commit_switch:
+            if self._active_goal is not None:
                 self.global_switches += 1
                 if abandoned_now:
                     self.abandoned_path_m += self._active_path_accum_m
-                # Ping-pong check: switching back within 1.0m of a goal from 1-2 switches ago (A->B->A)
-                if any(float(np.linalg.norm(chosen.goal_xy - prev_g)) <= 1.0 for prev_g in list(self._recent_goals)[-2:]):
+                if any(
+                    float(np.linalg.norm(chosen.goal_xy - prev_g)) <= self.lc.goal_match_radius_m
+                    for prev_g in list(self._recent_goals)[-2:]
+                ):
                     self.ping_pong_switches += 1
-                self._recent_goals.append(self._active_goal_xy.copy())
-            self._active_goal_xy = chosen.goal_xy.copy()
-            self._active_probe_xy = chosen.pose_xy.copy()
-            self._active_yaw = float(chosen.yaw)
-            self._active_kind = chosen.kind
-            self._active_set_step = int(step)
+                self._recent_goals.append(self._active_goal.anchor_xy.copy())
+            if chosen.kind == "remote_verify":
+                self.verify_mgr.record_verify_attempt(chosen_hid, step)
+            self._active_goal = ActiveGoalState(
+                goal_id=self._next_goal_id,
+                kind=chosen.kind,
+                anchor_xy=chosen.pose_xy.copy() if chosen.kind in ("historical", "remote_verify") else chosen.goal_xy.copy(),
+                probe_xy=chosen.pose_xy.copy(),
+                yaw=float(chosen.yaw),
+                set_step=int(step),
+                hold_start_xy=rxy.copy(),
+                hold_start_step=int(step),
+                hyp_id=chosen_hid,
+            )
+            self._next_goal_id += 1
             self._active_path_accum_m = 0.0
-            self._hold_start_xy = rxy.copy()
-            self._hold_start_step = int(step)
             if chosen.kind == "historical":
                 self.hist_waypoint_selected_count += 1
-        else:
-            self._active_probe_xy = chosen.pose_xy.copy()
-            if (
-                self._hold_start_xy is not None
-                and float(np.linalg.norm(rxy - self._hold_start_xy)) >= self.config.stall_net_disp_m
-            ):
-                self._hold_start_xy = rxy.copy()
-                self._hold_start_step = int(step)
+        elif self._active_goal is not None:
+            # Update stall anchor only when robot actually makes >= stall_net_disp_m progress
+            if float(np.linalg.norm(rxy - self._active_goal.hold_start_xy)) >= self.lc.stall_net_disp_m:
+                self._active_goal.hold_start_xy = rxy.copy()
+                self._active_goal.hold_start_step = int(step)
 
         if chosen.kind == "historical":
             self.hist_waypoint_steps += 1
+        elif chosen.kind == "remote_verify":
+            self.remote_verify_steps += 1
 
         rank_diff_now = False
         if vlfm_top1 is not None:
@@ -1488,19 +1864,25 @@ class SearchVerifyNBVPlanner:
                 if rank_diff_now:
                     self.effective_change_on_rank_diff += 1
 
-        nav_goal_xy = chosen.pose_xy if chosen.kind in ("historical", "verify_global") else chosen.goal_xy
+        # Navigate strictly toward stable anchor_xy (eliminates >0.10m jitter PointNav resets on held frontiers)
+        nav_goal_xy = self._active_goal.anchor_xy.copy() if self._active_goal is not None else chosen.goal_xy.copy()
+        reset_pn = bool(self._need_pointnav_reset)
+        self._need_pointnav_reset = False
+
         info = {
             "step": int(step),
             "mode": self.config.exploration_mode,
             "decision": f"global_{chosen.kind}",
             "reason": reason,
             "chosen_kind": chosen.kind,
+            "goal_id": int(self._active_goal.goal_id) if self._active_goal is not None else -1,
             "chosen_goal_xy": np.round(nav_goal_xy, 3).tolist(),
             "chosen_score": round(chosen.score, 4),
             "chosen_g_search": round(chosen.j_unc, 4),
             "chosen_g_verify": round(chosen.j_tar, 4),
             "chosen_cost_m": round(chosen.cost_m, 3),
-            "n_suspected": len(self.hyp_mgr.suspected()),
+            "n_suspected": len(self.verify_mgr.suspected()),
+            "reset_pointnav": reset_pn,
         }
         self.last_decision = info
 
@@ -1533,17 +1915,25 @@ class SearchVerifyNBVPlanner:
             "hist_waypoint_pool_size": len(self.historical_waypoints),
             "hist_waypoint_selected_count": int(self.hist_waypoint_selected_count),
             "hist_waypoint_steps": int(self.hist_waypoint_steps),
-            "reobs_trigger_count": int(self.reobs_trigger_count),
+            "reobs_trigger_count": int(self.search_reobs_trigger_count),
             "verify_trigger_count": int(self.verify_trigger_count),
-            "reobs_steps_executed": int(self.reobs_steps_executed),
+            "reobs_steps_executed": int(self.search_reobs_steps_executed),
+            "verify_steps_executed": int(self.verify_steps_executed),
+            "remote_verify_steps": int(self.remote_verify_steps),
             "reobs_mean_steps_per_trigger": round(
-                self.reobs_steps_executed / max(1, self.reobs_trigger_count), 3
+                self.search_reobs_steps_executed / max(1, self.search_reobs_trigger_count), 3
             )
-            if self.reobs_trigger_count > 0
+            if self.search_reobs_trigger_count > 0
             else 0.0,
-            "verify_recovery_count": int(self.hyp_mgr.verify_recovery_count),
-            "false_clue_reject_count": int(self.hyp_mgr.false_clue_reject_count),
-            "immediate_confirm_count": int(self.hyp_mgr.immediate_confirm_count),
+            "verify_mean_steps_per_trigger": round(
+                self.verify_steps_executed / max(1, self.verify_trigger_count), 3
+            )
+            if self.verify_trigger_count > 0
+            else 0.0,
+            "verify_recovery_count": int(self.verify_mgr.verify_recovery_count),
+            "false_clue_reject_count": int(self.verify_mgr.false_clue_reject_count),
+            "immediate_confirm_count": int(self.verify_mgr.immediate_confirm_count),
+            "final_hypotheses": self.verify_mgr.export_final_hypotheses(),
             "global_switches": int(self.global_switches),
             "switches_per_100_steps": round(100.0 * self.global_switches / max(1, self.explore_steps), 3),
             "ping_pong_switches": int(self.ping_pong_switches),
@@ -1559,6 +1949,6 @@ class SearchVerifyNBVPlanner:
                 "alpha_1": float(self.config.alpha_1),
                 "lambda_v": float(self.config.lambda_v),
                 "lambda_cost": float(self.config.lambda_cost),
-                "delta_switch": float(self.config.delta_switch),
+                "delta_switch": float(self.lc.delta_switch),
             },
         }

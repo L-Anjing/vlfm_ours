@@ -457,7 +457,7 @@ def _default_scan_root() -> Path:
     env = os.environ.get("SCAN_PLANNER_ROS2_ROOT")
     if env:
         return Path(env).resolve()
-    # .../workspace3/bamos_vlfm/vlfm/navigation/scan_planner_adapter.py
+    # .../workspace3/vlfm_ours/vlfm/navigation/scan_planner_adapter.py
     ws3 = Path(__file__).resolve().parents[3]
     return (ws3 / "SCAN-Planner-Ros2").resolve()
 

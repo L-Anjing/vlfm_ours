@@ -120,18 +120,6 @@ class BaseObjectNavPolicy(BasePolicy):
         self._pointnav_reset_total = 0
         self._nav_goal_changes = 0
 
-        # Process-local configuration: no shared editable-install changes.
-        from vlfm.bamos.config import BamosConfig
-        self._bamos_config = BamosConfig.from_env()
-        self._bamos = None
-        from vlfm.bamos.object_hypothesis import ObjectBayesConfig
-        self._object_bayes_config = ObjectBayesConfig.from_env()
-        self._object_bayes = None
-        if self._object_bayes_config.mode != "baseline":
-            if self._bamos_config.enabled and self._bamos_config.mode != "baseline":
-                raise ValueError("Object Bayes requires old belief/IG disabled")
-            from vlfm.bamos.bayesian_object_map import BayesianObjectMap
-            self._object_bayes = BayesianObjectMap(self._object_bayes_config)
         self._num_steps = 0
         self._did_reset = False
         self._last_goal = np.zeros(2)
@@ -147,25 +135,12 @@ class BaseObjectNavPolicy(BasePolicy):
                 hole_area_thresh=hole_area_thresh,
             )
 
-        self._search = None
-        if os.environ.get("SEARCH_SETTINGS"):
-            from vlfm.search.controller import SearchController
-            self._search = SearchController(self)
-        self._search_v2 = None
         from vlfm.nbv.multitarget import MultiTargetSearchWrapper
         self._multitarget = MultiTargetSearchWrapper.from_env()
 
     def _reset(self) -> None:
-        if getattr(self, "_search", None) is not None:
-            self._search.reset()
-        if getattr(self, "_search_v2", None) is not None:
-            self._search_v2.reset()
         if getattr(self, "_multitarget", None) is not None:
             self._multitarget.reset()
-        if getattr(self, "_object_bayes", None) is not None:
-            self._object_bayes.reset()
-        if getattr(self, "_bamos", None) is not None:
-            self._bamos.reset()
         self._target_object = ""
         self._pointnav_policy.reset()
         if getattr(self, "_nav_backend_obj", None) is not None:
@@ -205,11 +180,6 @@ class BaseObjectNavPolicy(BasePolicy):
         """
         self._pre_step(observations, masks)
 
-        if self._bamos_config.enabled and self._bamos_config.mode != "baseline" and self._bamos is None:
-            from vlfm.bamos.controller import BamosController
-            self._bamos = BamosController(self._bamos_config, getattr(self, "_obstacle_map", None))
-        if self._bamos is not None:
-            self._bamos.semantic_map = getattr(self, "_value_map", None)
         object_map_rgbd = self._observations_cache["object_map_rgbd"]
         detections = [
             self._update_object_map(rgb, depth, tf, min_depth, max_depth, fx, fy)
@@ -239,10 +209,6 @@ class BaseObjectNavPolicy(BasePolicy):
         if len(action_numpy) == 1:
             action_numpy = action_numpy[0]
         print(f"Step: {self._num_steps} | Mode: {mode} | Action: {action_numpy}")
-        if getattr(self, "_search", None) is not None:
-            self._search.finish(self, int(pointnav_action.reshape(-1)[0].item()), mode)
-        if getattr(self, "_search_v2", None) is not None:
-            self._search_v2.finish(self, int(pointnav_action.reshape(-1)[0].item()), mode)
         self._policy_info.update(self._get_policy_info(detections[0]))
         self._num_steps += 1
 
@@ -279,19 +245,6 @@ class BaseObjectNavPolicy(BasePolicy):
             # Multi-target No-STOP protocol: detections are registered online without
             # entering the single-object 0.1m approach / early STOP loop.
             return None
-        v2 = getattr(self, "_search_v2", None)
-        if (v2 is not None and v2.config.multi_instance and
-                v2.config.mode == "active"):
-            # Minimal V2 multi-instance search: instance reports are separate from
-            # mission STOP; exploration remains active after reports.
-            return None
-        backend = getattr(self, "_object_bayes", None)
-        if backend is not None:
-            original_goal = (self._object_map.get_best_object(self._target_object, position)
-                             if self._object_map.has_object(self._target_object) else None)
-            goal = backend.decide(self._target_object, position, original_goal, self._num_steps,
-                                  os.environ.get("BAMOS_EPISODE_KEY", "unassigned"))
-            return goal if backend.config.mode == "bayes_active" else original_goal
         if self._object_map.has_object(self._target_object):
             return self._object_map.get_best_object(self._target_object, position)
         else:
@@ -377,12 +330,6 @@ class BaseObjectNavPolicy(BasePolicy):
             if has_coco
             else self._object_detector.predict(img, caption=self._non_coco_caption)
         )
-        # Optional evaluation corruption uses only the detector output already
-        # available in this call. No extra model, mask or privileged GT request.
-        from vlfm.bamos.object_error_injection import candidate, append_detection
-        injected = candidate(detections, target_classes,
-                             self._coco_threshold if has_coco else self._non_coco_threshold,
-                             self._num_steps)
         detections.filter_by_class(target_classes)
         det_conf_threshold = self._coco_threshold if has_coco else self._non_coco_threshold
         # Pluggable weak/borderline clue capture (used ONLY when Search-Verify M-D2 is enabled)
@@ -404,16 +351,6 @@ class BaseObjectNavPolicy(BasePolicy):
             detections.filter_by_class(target_classes)
             detections.filter_by_conf(self._non_coco_threshold)
 
-        # Apply the same stateless corruption before both VLFM and BAMOS consume
-        # the result, including baseline runs. It never consumes navigation RNG.
-        detections = append_detection(detections, injected, target_classes[0], self._num_steps,
-                                      self._bamos_config.random_seed, self._bamos_config.miss_injection_rate)
-        if self._bamos_config.miss_injection_rate > 0:
-            from vlfm.bamos.observation_adapter import should_drop
-            keep = [not should_drop(os.environ.get("BAMOS_EPISODE_KEY", "unknown"),
-                        self._num_steps, i, self._bamos_config.random_seed,
-                        self._bamos_config.miss_injection_rate) for i in range(detections.num_detections)]
-            detections._filter(torch.tensor(keep, dtype=torch.bool))
         return detections
 
     @staticmethod
@@ -922,41 +859,7 @@ class BaseObjectNavPolicy(BasePolicy):
 
         cone_fov = get_fov(fx, depth.shape[1])
         self._object_map.update_explored(tf_camera_to_episodic, max_depth, cone_fov)
-
-        if getattr(self, "_object_bayes", None) is not None:
-            self._observe_object_bayes(rgb, self._observations_cache.get("bamos_raw_depth", depth),
-                                       tf_camera_to_episodic, min_depth, max_depth, fx, fy,
-                                       object_bayes_clouds,
-                                       uncertain=len(bamos_masks) != detections.num_detections)
-
-        if self._bamos is not None:
-            # Habitat adapter provides raw depth, before depth filtering/hole filling.
-            bamos_depth = self._observations_cache.get("bamos_raw_depth", depth)
-            self._observe_bamos(rgb, bamos_depth, tf_camera_to_episodic, min_depth, max_depth,
-                                fx, fy, detections, bamos_masks)
         return detections
-
-    def _observe_object_bayes(self, rgb, depth, pose, near, far, fx, fy, clouds,
-                              detector_ok=True, uncertain=False):
-        from vlfm.bamos.observation_adapter import make_observation
-        obs = make_observation(episode_id=os.environ.get("BAMOS_EPISODE_KEY", "unassigned"),
-            frame_id=self._num_steps, rgb=rgb, depth=depth, pose=pose, fx=fx, fy=fy,
-            min_depth=near, max_depth=far, category=self._target_object, detected=bool(clouds),
-            detector_ok=detector_ok, confidence=[], boxes=[], masks=[])
-        self._object_bayes.observe(obs, clouds, uncertain=uncertain)
-
-    def _observe_bamos(self, rgb, depth, pose, min_depth, max_depth, fx, fy,
-                       detections, masks, detector_ok=True):
-        from vlfm.bamos.observation_adapter import make_observation
-        obs = make_observation(
-            episode_id=os.environ.get("BAMOS_EPISODE_KEY", "unassigned"),
-            frame_id=self._num_steps, rgb=rgb, depth=depth, pose=pose, fx=fx, fy=fy,
-            min_depth=min_depth, max_depth=max_depth, category=self._target_object,
-            detected=bool(detections is not None and detections.num_detections),
-            detector_ok=detector_ok,
-            confidence=detections.logits.tolist() if detections is not None else [],
-            boxes=detections.boxes.tolist() if detections is not None else [], masks=masks)
-        self._bamos.observe(obs)
 
     def _cache_observations(self, observations: "TensorDict") -> None:
         """Extracts the rgb, depth, and camera transform from the observations.
