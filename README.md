@@ -1,130 +1,107 @@
-# 当前研究：Bayesian Object Map
+# VLFM × Predictive Visual Exploration
 
-本轮使用独立对象存在概率增强目标记忆和目标选择；**不启用旧 Frontier IG**。调用链见 [SOURCE_ANALYSIS.md](SOURCE_ANALYSIS.md)，新方法与参数见 [METHOD.md](METHOD.md)。旧阶段内容和运行入口保留在下文。
+### 语义引导 · 离散动作导航 · LiDAR 几何前瞻 · 历史搜索记忆
 
-```bash
-cd /media/user/data1/carl/workspace3/bamos_vlfm
-# 先检查 nvidia-smi 和 tmux ls。默认单卡 GPU 1、端口 12381–12384。
-# object_bayes_models 已存在时跳过启动；不停止任何原有服务。
-./scripts/start_object_bayes_services.sh
-./scripts/run_object_bayes_baseline.sh
-./scripts/run_object_bayes_shadow.sh
-./scripts/run_object_bayes_active.sh
+Habitat HM3D · RGB-D · MID-360-like simulated LiDAR · N3-B2 · BAMOS-inspired Evidence
 
-# 对象模块与受控验证
-PYTHONPATH="$PWD" MPLCONFIGDIR="$PWD/runtime/matplotlib" \
-  /home/carl/miniforge3/envs/vlfm/bin/python -m unittest discover -s test/object_bayes -v
-PYTHONPATH="$PWD" MPLCONFIGDIR="$PWD/runtime/matplotlib" \
-  /home/carl/miniforge3/envs/vlfm/bin/python scripts/object_bayes_controlled.py
+[系统架构](#系统架构) · [快速开始](#快速开始) · [方法与边界](#方法与边界) · [代码布局](#代码布局) · [研究状态](#研究状态)
 
-# 使用已冻结24任务的串行完整实验（label 必须新建）
-/home/carl/miniforge3/envs/vlfm/bin/python scripts/run_object_bayes_suite.py --label reproduction_object
+本项目基于 VLFM，研究未知室内环境中的目标导航与同类别多实例持续搜索。通过 RGB-D 维持导航地图和语义价值，通过独立模拟 LiDAR 获取相机尚未覆盖的几何结构，再沿离散动作规划器预测的相机轨迹评价未来视觉收益。
 
-# 每模式输出目录可由 BAMOS_OUTPUT 覆盖；OBJECT_BAYES_CONFIG 覆盖对象参数。
-# 误检条件：normal / false_positive / false_negative / mixed_error。
-# 漏检条件还需设置统一 BAMOS_MISS_RATE=.2；完整实验脚本自动设置。
-OBJECT_ERROR_CONDITION=false_positive ./scripts/run_object_bayes_active.sh
+当前为研究实现。性能结论需要固定任务、相同预算和独立 GT 核验支持，不能将模块接入或单个成功回放解释为稳定性能提升。
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    RGBD[真实 RGB-D] --> Map[原始 VLFM 导航地图]
+    RGBD --> Value[BLIP-2 语义 Value Map]
+    Map --> Frontier[原始 Frontier 候选]
+    Frontier --> Planner[N3-B2 离散动作候选规划]
+    LiDAR[MID-360-like 模拟 LiDAR] --> Geometry[独立 LiDAR BEV]
+    Planner --> Prediction[未来相机沿途可见范围]
+    Geometry --> Prediction
+    RGBD --> Memory[相机覆盖与历史观测质量]
+    Prediction --> Gain[去重后的剩余视觉收益]
+    Memory --> Gain
+    Value --> Selection[语义排序与有界几何辅助]
+    Gain --> Selection
+    Selection --> Execution[N3-B2 实际执行]
 ```
 
-本轮 HM3D 六类目标均由 YOLO 处理。分卡复现时先检查两卡空闲显存。仅在没有同名独立服务时启动下面的服务，BLIP-2 在 GPU 1，SAM、YOLO 与 Habitat 在 GPU 0。该配置不支持需要 GroundingDINO 的任务。
+LiDAR 几何地图与 RGB-D 导航地图独立。LiDAR 不生成正式 Frontier，不为导航器提供额外可通行空间。在线规划不读取 GT、NavMesh、真实未来位姿或未来深度。
+
+## 快速开始
+
+### 1. 准备环境
+
+沿用原始 VLFM 的 Habitat、HM3D、模型权重和依赖安装流程，参见 [VLFM](https://github.com/bdaiinstitute/vlfm)。数据集、权重、历史运行配置和模型服务需要在本地准备，这些资产不随仓库分发。
+
+当前实验脚本沿用工作站 Conda 环境。迁移时先检查 `scripts/run_predictive_v23.sh` 中 Python 路径、CUDA 设备、PYTHONPATH，以及历史配置和任务文件位置。此入口依赖本地历史实验资产，尚非全新克隆后的一键复现包。
+
+复用已有模型服务的端口为 12181–12184。执行前确认服务与 GPU 可用，脚本不应启动或终止他人的模型服务。
+
+### 2. 小规模真实闭环验证
+
+在工程根目录执行，输出目录必须为新目录。
 
 ```bash
-export CUDA_VISIBLE_DEVICES=0
-OBJECT_HM3D_SPLIT=1 ./scripts/start_object_bayes_services.sh
-# 端口 12382–12384 就绪后，用逗号分隔的 episode ID 指定少量录像。
-OBJECT_VIDEO_EPISODES=0 ./scripts/run_object_bayes_active.sh
-# 新标签全套复现，含全新 baseline。消融与离线汇总在配对完成后执行。
-/home/carl/miniforge3/envs/vlfm/bin/python scripts/run_object_bayes_suite.py --label fresh_near
-/home/carl/miniforge3/envs/vlfm/bin/python scripts/run_object_bayes_ablation.py --label fresh_near --condition normal
-/home/carl/miniforge3/envs/vlfm/bin/python scripts/finish_object_bayes_suite.py --label fresh_near
+bash scripts/run_predictive_v23.sh run.py \
+  single E 7 runtime/predictive_v23/manual_smoke 35
 ```
 
-[最终结果与 MP4](results/README.md) · [统一指标表](results/object_v2/metrics.csv) · [实例核验](results/object_v2/verified_cases.png)。默认不录像，可指定 OBJECT_VIDEO_EPISODES。每次运行最多保留三份几何快照。回放每秒 10 帧，每步一帧，编码不进入策略计时。
+`single` 为单目标任务，`E` 为沿途 Binary 几何辅助，`7` 为冻结任务索引，最后一个参数为动作预算。
 
-原始记录保留在 archives/object_v2.zip。首版、旧基线与旧 Frontier 阶段分存 object_v1.zip、phase0.zip、previous_frontier.zip。历史文档中的 results 路径对应归档内相对路径。使用 unzip -n archives/object_v2.zip 可在工程根目录恢复原始记录，不覆盖新文件。运行新实验无需解压。只在恢复首版对照记录后使用 --reuse-baselines object_v1。
+### 3. 后台批量实验
 
-配置位于 `config/object_bayes/`，模式是 baseline/bayes_shadow/bayes_active；这与历史 BAMOS_MODE 区分。三个新入口强制旧 BAMOS_MODE=baseline、清除旧 BAMOS_CONFIG。参数是未标定实验假设，默认 prior=.3、PD=.8×visibility、PF=.05×visibility、接受/撤销=.7/.2。对象点云和原来的目标位置保持规则被复用，active 目标存在性由独立概率后端决定。
-
-结果位于 `results/bayesian_object_map/`，合成曲线位于 `controlled_sequences/`，真实轨迹、对象事件与目标决策在各运行目录。`object_observations.jsonl`、`object_goals.jsonl`、`object_snapshots/` 可用 `scripts/visualize_object_bayes.py <运行目录> --output <图目录>` 绘图。实例真值无法可靠核验时，相关指标保持 NOT AVAILABLE，不能将 detector 首次报告当作真实检出。
-
----
-
-# BAMOS-VLFM
-
-独立于 `../vlfm/vlfm` 的研究工程，保留内部 package 名 `vlfm`。不安装新网络、不修改共享 Conda 环境、不向原项目 remote 推送。完整继承原部署 commit `584ed56008754fde7997d904983607def8328322` 及复制时的本地修改。
-
-已实现三个模式：`baseline` 执行原 VLFM；`shadow` 维护代表性目标位置的二维概率信念、计算互信息及联合排序，但执行原策略；`active` 仅将联合排序用于原有 Frontier 选择。原始目标导航、初始化扫描、检测器、建图及 PointNav 保持原逻辑。当前实际策略是 **HabitatITMPolicyV2**；融合接口针对该部署版本，未声称覆盖 ITMPolicy/V3。
-
-当前实现是 **BAMOS-inspired 二维适配**，不是原 BAMOS 的完整移植。固定目标高度、常数检测率、空间先验、mask 位置似然简化及原始算法对应关系见 [METHOD.md](docs/bamos/METHOD.md)。实验结论、验证证据及未执行项见 [STATUS.md](STATUS.md)。
-
-2026-12-12 验证：24 项单元/策略回放测试通过；正常检测及额外漏检率 0.2/0.4 均完成三模式各五个固定 Habitat episode，汇总位于 [results/comparison/final](results/comparison/final/overview.json)。三模式 Success=100%、平均 SPL≈0.68724，动作序列相同，**尚未取得实际选点变化或性能收益**。所有 episode 来自一个场景，结果仅作最小闭环验证。新增配对检查拒绝未完成、数量不足或配置不一致的实验。最新 [地图](results/comparison/final/figures/belief_visibility.png) 和 [候选评分](results/comparison/final/figures/frontier_scores.png) 来自真实 active 运行。
-
-## 本机运行
-
-所有命令从本工程根目录执行。无需 `pip install -e .`，不依赖默认 shell 的 `/usr/bin/python`。脚本默认使用 `/home/carl/miniforge3/envs/vlfm/bin/python`，可通过 `VLFM_PYTHON` 覆盖；以进程级 `PYTHONPATH` 确保 policy、mapping、run 均来自本工程，并输出 `imports.json`。
+先核对 `scripts/predictive_v23/pipeline.py` 中的任务、输出目录和恢复逻辑。仅在没有同一批次运行时启动。
 
 ```bash
-cd /media/user/data1/carl/workspace3/bamos_vlfm
+tmux new-session -d -s predictive_v23 \
+  'bash scripts/run_predictive_v23.sh pipeline.py > results/predictive_v23/pipeline.log 2>&1'
 
-# 首次且仅在专属服务未运行时启动；独立端口 12281–12284。
-./scripts/start_bamos_services.sh
-# 查看服务加载情况：
-tmux list-windows -t bamos_vlfm_models
-
-# 每次自动创建新输出目录，拒绝覆盖已有运行。
-./scripts/run_baseline.sh
-./scripts/run_bamos_shadow.sh
-./scripts/run_bamos_active.sh
-
-# Phase 1 复现：信念观察器开启，信息增益关闭。
-BAMOS_CONFIG="$PWD/config/bamos/phase1.json" \
-  BAMOS_OUTPUT="$PWD/results/phase1_belief/reproduction" \
-  ./scripts/run_bamos_shadow.sh
-
-# 已通过 Shadow 验收后的三模式、三个额外漏检率的串行五 episode 配对实验。
-/home/carl/miniforge3/envs/vlfm/bin/python scripts/run_paired_experiments.py \
-  --label reproduction --miss-rates 0.0 0.2 0.4
-
-# 数值与原策略路径集成回放测试；仿真证据另见 results/，这些测试不替代 Habitat。
-PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 \
-  /home/carl/miniforge3/envs/vlfm/bin/python -m unittest discover -s test/bamos -v
-python scripts/audit_bamos_isolation.py
+bash scripts/predictive_v23/status.sh
+tmux attach -t predictive_v23
 ```
 
-服务启动脚本在端口或同名 tmux session 已占用时拒绝启动；不停止其他进程。所有评估串行使用 GPU 0。数据集、模型权重通过链接读取；源码、Git 对象、运行锁、YOLO traced cache、日志、视频、checkpoint 目录均独立。原环境中的第三方依赖可继续从原有安装位置读取，`vlfm` 的全部实际模块必须属于本工程。
+结果完整性以逐任务记录及后处理错误清单为准。`FINAL_STATUS.json` 表示流水线退出，不能单独证明所有实验、评价和视频均成功。
 
-脚本默认 3 个固定 HM3D val episode；五 episode 使用：
+## 方法与边界
 
-```bash
-./scripts/run_bamos_active.sh \
-  habitat.dataset.data_path="$PWD/results/fixtures/hm3d_five.json.gz" \
-  habitat_baselines.test_episode_count=5
+| 组件 | 作用 | 主要实现 |
+|---|---|---|
+| VLFM | 原始语义价值、地图融合、Frontier | `vlfm/policy/`、`vlfm/mapping/` |
+| N3-B2 | 已知 RGB-D 安全区域上的离散动作规划 | `vlfm/navigation/discrete_b2.py` |
+| LiDAR | 五方向深度渲染生成独立模拟回波 | `vlfm/lidar/sensor.py` |
+| 几何预测 | 当前地图上的未来相机可见性查询 | `vlfm/lidar/`、`vlfm/lidar_b/` |
+| 候选评价 | 无副作用规划、覆盖去重、语义融合 | `vlfm/predictive_exploration/` |
+| 实例搜索 | 实例记忆、独立报告和持续探索 | `vlfm/search_v2/` |
+
+首轮候选评价使用前 5 个有效语义候选及最多 10 个预测动作。语义 Tie-break 的竞争范围为 0.01，有界奖励采用 `V + 0.015 G / (G + 5)`，面积单位为平方米。参数属于固定实验假设。
+
+模拟 LiDAR 使用 360° 水平视场、约 −7° 至 +52° 垂直视场及 20 m 建图量程。它是 MID-360-like 几何近似，未复现真实设备扫描物理与反射率模型。
+
+当前 V2.3 累计记忆采用 BEV 相机覆盖上的距离、角度质量代理与位姿分组去重，尚非历史分高度 Surface Evidence 的原样接入。Q 未标定为检测概率，E 不是目标存在后验。Binary 与 Accumulated 的收益差异仍需实际动作和配对结果验证。
+
+## 研究状态
+
+V2.3 已执行真实 Habitat 单目标及多实例实验。初始批次出现多实例任务索引和视频工具路径问题，相关失败必须保留并核验，不能将运行完成数直接视为有效评测规模。README 不据不完整配对结果宣称算法优于基线。
+
+GT 仅在独立离线评价端用于目标核验。多实例报告与最终 STOP 分离，机器人不知道真实目标总数。历史算法、诊断工具与其他实验性模块保留，具体研究入口通过独立脚本启用。
+
+## 代码布局
+
+```text
+vlfm/
+├── policy/                   # VLFM 策略与实验接入
+├── mapping/                  # 原始导航与语义地图
+├── navigation/               # PointNav 辅助及离散动作规划
+├── lidar/                    # 模拟传感器、几何地图、可见性预测
+├── lidar_b/                  # 独立 BEV 前瞻
+├── predictive_exploration/   # V2.3 候选轨迹与收益融合
+├── search_v2/                # 表面证据与多实例记忆
+└── bamos/                    # 历史概率建模与评价支持
+scripts/predictive_v23/       # 实验、恢复、评价与视频入口
 ```
 
-固定切片取自 `4ok3usBNeis` 官方 val shard 的前五项。当前 Habitat loader 按 shard 内顺序重编号为 0–4，原始 JSON 中的 episode_id 多为 0；实际编号、类别与来源索引保存在 `results/fixtures/manifest.json`。没有按算法结果筛选 episode，样本仅来自一个场景，不能用来论证泛化或统计显著提升。
-
-## 配置与输出
-
-`config/bamos/phase1.json`、`shadow.json`、`active.json` 为独立配置。`BAMOS_CONFIG` 指定文件；`BAMOS_MODE`、`BAMOS_SEED`、`BAMOS_MISS_RATE` 可作进程级覆盖。配置支持 enabled、mode、detection_probability、false_positive_probability、belief_resolution、observation_deduplication、information_gain_enabled、fusion_lambda、miss_injection_rate、random_seed；其余几何与去重参数见 `vlfm/bamos/config.py`。
-
-默认假设 eta_t=0.5、eta_f=0.01、分辨率 0.5m、lambda=0.3。这些是测试假设，未标定。漏检注入按 seed/scene/episode/frame/instance 的哈希在原检测结果进入策略前丢弃检测；三个模式使用相同机制，BAMOS 无法获得丢弃前的信息。额外漏检率不等于检测器总漏检率。
-
-每次运行保存配置、实际 import 路径、动作序列、Success/SPL、步数、路径长度、首次报告检测、GPU 内存采样峰值。最终评估从 Habitat SPL 已累积的距离计数器读取完整三维路径（含末步）；早期 Phase 0/1 记录使用水平 GPS 样本距离。GT 不进入搜索算法，`first_true_detection_step` 没有真实实例核验时保持 null。完整策略计时与检测/排序段计时分别记录，GPU 数值包括同 GPU 上的专属服务。
-
-Shadow/Active 另保存 `observations.jsonl`、`rankings.jsonl` 和 `maps/*.npz`；每 25 帧及正检测时存 RGB-D、原 Occupancy/Value Map、信念、实际可见性、轨迹。视频开启时也将两张新增地图接入原 Habitat 可视化：
-
-```bash
-./scripts/run_bamos_active.sh habitat_baselines.eval.video_option='["disk"]'
-
-MPLCONFIGDIR="$PWD/runtime/matplotlib" /home/carl/miniforge3/envs/vlfm/bin/python \
-  scripts/visualize_bamos_results.py <运行目录> --output <图表目录>
-python scripts/analyze_bamos_views.py <运行目录>
-python scripts/compare_bamos_results.py \
-  --baseline <baseline目录> --shadow <shadow目录> --active <active目录> \
-  --output results/comparison/custom
-```
-
-排序逐决策 min-max 归一化，常数映射为 0；IG 恒定/不可用或 lambda=0 时保持原排序。只重排点，返回给原 Frontier 保持阈值和历史判断的仍是原始语义值。日志区分原始/联合首位、经过当前历史保持逻辑的反事实选择和真实选择；反事实不是另一条独立轨迹。预测 yaw 是几何到达方向，未当作实际执行指令；后续观测与预测的差异可由 `view_execution_diagnostics.json` 检查。
-
-
-原部署 README 作为来源记录保存在 [VLFM_DEPLOYED_README.md](docs/bamos/VLFM_DEPLOYED_README.md)；本工程运行使用上面的隔离启动方式。
+数据集、模型权重、runtime、results、archives 与 MP4 不纳入本次代码发布。保留上游许可证和版权说明。README 组织参考 [FAST-LIO × TerrainMinco](https://github.com/L-Anjing/fastlio_minco)。

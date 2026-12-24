@@ -5,10 +5,12 @@ from typing import Any, Dict, List, Tuple, Union
 
 import cv2
 import numpy as np
+import torch
 from torch import Tensor
 
 from vlfm.mapping.frontier_map import FrontierMap
 from vlfm.mapping.value_map import ValueMap
+from vlfm.nbv import create_exploration_planner
 from vlfm.policy.base_objectnav_policy import BaseObjectNavPolicy
 from vlfm.policy.utils.acyclic_enforcer import AcyclicEnforcer
 from vlfm.search_v2.config import SearchV2Config
@@ -65,6 +67,10 @@ class BaseITMPolicy(BaseObjectNavPolicy):
             self._search_v2 = SearchV2Controller(self)
         else:
             self._acyclic_enforcer = AcyclicEnforcer()
+        self._nbv_planner, self._exploration_mode = create_exploration_planner(
+            map_size=self._obstacle_map.size if getattr(self, "_compute_frontiers", False) else 1000,
+            ppm=self._obstacle_map.pixels_per_meter if getattr(self, "_compute_frontiers", False) else 20.0,
+        )
 
     def _reset(self) -> None:
         super()._reset()
@@ -77,13 +83,56 @@ class BaseITMPolicy(BaseObjectNavPolicy):
         self._last_frontier = np.zeros(2)
         if getattr(self, "_search_v2", None) is not None:
             self._search_v2.reset()
+        if getattr(self, "_nbv_planner", None) is not None:
+            self._nbv_planner.reset()
 
     def _explore(self, observations: Union[Dict[str, Tensor], "TensorDict"]) -> Tensor:
         frontiers = self._observations_cache["frontier_sensor"]
         self._last_frontiers = np.asarray(frontiers, float).reshape(-1, 2).copy()
-        if np.array_equal(frontiers, np.zeros((1, 2))) or len(frontiers) == 0:
-            print("No frontiers found during exploration, stopping.")
-            return self._stop_action
+        mt = getattr(self, "_multitarget", None)
+        no_frontiers = np.array_equal(frontiers, np.zeros((1, 2))) or len(frontiers) == 0
+        if no_frontiers:
+            nbv = getattr(self, "_nbv_planner", None)
+            has_hist_fb = (
+                mt is not None
+                and nbv is not None
+                and bool(getattr(nbv, "historical_waypoints", None))
+            )
+            if not has_hist_fb:
+                print("No frontiers found during exploration, stopping.")
+                return self._stop_action
+            frontiers = np.empty((0, 2), dtype=float)
+        elif mt is not None and getattr(self, "_nbv_planner", None) is None:
+            # M-G0 post-discovery suppression: zero ValueMap & filter frontiers within 1.0m
+            mt.apply_post_discovery_suppression(value_map=self._value_map)
+            for c_xy in mt.suppressed_centers_xy():
+                if float(np.linalg.norm(self._last_frontier - c_xy)) <= mt.suppress_radius_m:
+                    self._last_value = float("-inf")
+                    break
+            frontiers = mt.filter_frontiers(frontiers)
+        if getattr(self, "_nbv_planner", None) is not None:
+            exec_mode, direct_act, goal_xy, nbv_info = self._nbv_planner.select_and_act(
+                self,
+                self._observations_cache["robot_xy"],
+                self._observations_cache["robot_heading"],
+                frontiers,
+                self._obstacle_map,
+                self._value_map,
+                int(self._num_steps),
+            )
+            os.environ["DEBUG_INFO"] = (
+                f"NBV({self._exploration_mode}): {nbv_info.get('decision', '')}"
+            )
+            if exec_mode == "stop":
+                return self._stop_action
+            if exec_mode in ("local_reobs", "global_astar") and direct_act is not None:
+                return torch.tensor([[int(direct_act)]], dtype=torch.long)
+            if goal_xy is not None:
+                self._last_frontier = goal_xy
+                action = self._pointnav(goal_xy, stop=False)
+                if int(action.detach().cpu().reshape(-1)[0].item()) == 0:
+                    return torch.tensor([[2]], dtype=torch.long)
+                return action
         if getattr(self, "_nav_backend_name", "pointnav") in (
                 "scan_planner", "scan_planner_lidar"):
             # N2: strict pure backend.  Temporary blacklist/arrival cooldown
@@ -131,6 +180,8 @@ class BaseITMPolicy(BaseObjectNavPolicy):
             os.environ["DEBUG_INFO"] = f"Best value: {best_value*100:.2f}%"
             print(f"Best value: {best_value*100:.2f}%")
             pointnav_action = self._pointnav(best_frontier, stop=False)
+            if mt is not None and int(pointnav_action.detach().cpu().reshape(-1)[0].item()) == 0:
+                return torch.tensor([[2]], dtype=torch.long)
 
             return pointnav_action
         # A* lookahead feedback: only temporarily exclude unreachable/reached

@@ -152,12 +152,16 @@ class BaseObjectNavPolicy(BasePolicy):
             from vlfm.search.controller import SearchController
             self._search = SearchController(self)
         self._search_v2 = None
+        from vlfm.nbv.multitarget import MultiTargetSearchWrapper
+        self._multitarget = MultiTargetSearchWrapper.from_env()
 
     def _reset(self) -> None:
         if getattr(self, "_search", None) is not None:
             self._search.reset()
         if getattr(self, "_search_v2", None) is not None:
             self._search_v2.reset()
+        if getattr(self, "_multitarget", None) is not None:
+            self._multitarget.reset()
         if getattr(self, "_object_bayes", None) is not None:
             self._object_bayes.reset()
         if getattr(self, "_bamos", None) is not None:
@@ -212,6 +216,8 @@ class BaseObjectNavPolicy(BasePolicy):
             for (rgb, depth, tf, min_depth, max_depth, fx, fy) in object_map_rgbd
         ]
         robot_xy = self._observations_cache["robot_xy"]
+        if getattr(self, "_multitarget", None) is not None:
+            self._multitarget.update_odometry(robot_xy)
         goal = self._get_target_object_location(robot_xy)
 
         if not self._done_initializing:  # Initialize
@@ -269,6 +275,10 @@ class BaseObjectNavPolicy(BasePolicy):
         raise NotImplementedError
 
     def _get_target_object_location(self, position: np.ndarray) -> Union[None, np.ndarray]:
+        if getattr(self, "_multitarget", None) is not None:
+            # Multi-target No-STOP protocol: detections are registered online without
+            # entering the single-object 0.1m approach / early STOP loop.
+            return None
         v2 = getattr(self, "_search_v2", None)
         if (v2 is not None and v2.config.multi_instance and
                 v2.config.mode == "active"):
@@ -357,6 +367,7 @@ class BaseObjectNavPolicy(BasePolicy):
         return policy_info
 
     def _get_object_detections(self, img: np.ndarray) -> ObjectDetections:
+        self._last_weak_detections: List[Tuple[List[float], float, str]] = []
         target_classes = self._target_object.split("|")
         has_coco = any(c in COCO_CLASSES for c in target_classes) and self._load_yolo
         has_non_coco = any(c not in COCO_CLASSES for c in target_classes)
@@ -374,6 +385,17 @@ class BaseObjectNavPolicy(BasePolicy):
                              self._num_steps)
         detections.filter_by_class(target_classes)
         det_conf_threshold = self._coco_threshold if has_coco else self._non_coco_threshold
+        # Pluggable weak/borderline clue capture (used ONLY when Search-Verify M-D2 is enabled)
+        nbv_ref = getattr(self, "_nbv_planner", None)
+        if nbv_ref is not None and getattr(getattr(nbv_ref, "config", None), "use_verify", False):
+            low_c = (
+                float(nbv_ref.config.weak_coco_low_conf)
+                if has_coco
+                else float(nbv_ref.config.weak_non_coco_low_conf)
+            )
+            for bx, sc, ph in zip(detections.boxes.tolist(), detections.logits.tolist(), detections.phrases):
+                if low_c <= float(sc) < float(det_conf_threshold):
+                    self._last_weak_detections.append(([float(v) for v in bx], float(sc), str(ph)))
         detections.filter_by_conf(det_conf_threshold)
 
         if has_coco and has_non_coco and detections.num_detections == 0:
@@ -751,6 +773,24 @@ class BaseObjectNavPolicy(BasePolicy):
         if getattr(self, "_search_v2", None) is not None:
             self._search_v2.observe_evidence(self, rgb, raw_depth_v2, tf_camera_to_episodic,
                                              min_depth, max_depth, fx, fy, detector_ok=True)
+        if getattr(self, "_nbv_planner", None) is not None and getattr(self, "_compute_frontiers", False):
+            self._nbv_planner.update_from_observation(
+                self._observations_cache["robot_xy"],
+                self._observations_cache["robot_heading"],
+                self._obstacle_map,
+                target_detected=bool(detections.num_detections > 0),
+                step=int(self._num_steps),
+            )
+            nbv_cfg = getattr(self._nbv_planner, "config", None)
+            if (
+                getattr(self, "_multitarget", None) is not None
+                and not getattr(nbv_cfg, "disable_spatial_zeroing", False)
+            ):
+                self._multitarget.apply_post_discovery_suppression(
+                    spatial_map=getattr(self._nbv_planner, "spatial_map", None),
+                    nbv_planner=self._nbv_planner,
+                )
+        sv_accepted_clouds: List[Tuple[np.ndarray, float]] = []
         bamos_masks = []
         object_bayes_clouds = []
         search_v2_clouds = []
@@ -797,6 +837,23 @@ class BaseObjectNavPolicy(BasePolicy):
                 fx,
                 fy,
             )
+            if cloud is not None and getattr(self, "_multitarget", None) is not None:
+                nbv = getattr(self, "_nbv_planner", None)
+                nbv_cfg = getattr(nbv, "config", None) if nbv is not None else None
+                if nbv is not None and getattr(nbv_cfg, "use_verify", False):
+                    sv_accepted_clouds.append((cloud, float(detections.logits[idx])))
+                else:
+                    self._multitarget.register_accepted_cloud(
+                        cloud,
+                        step=int(self._num_steps),
+                        conf=float(detections.logits[idx]),
+                    )
+                    if not getattr(nbv_cfg, "disable_spatial_zeroing", False):
+                        self._multitarget.apply_post_discovery_suppression(
+                            spatial_map=getattr(nbv, "spatial_map", None) if nbv is not None else None,
+                            value_map=getattr(self, "_value_map", None) if nbv is None else None,
+                            nbv_planner=nbv,
+                        )
             if cloud is None and getattr(self, "_object_bayes", None) is not None:
                 observed = self._object_map.last_observation_cloud
                 object_bayes_clouds.append((observed, False) if observed is not None else None)
@@ -813,6 +870,55 @@ class BaseObjectNavPolicy(BasePolicy):
             self._search_v2.observe_detections(
                 self, detections, search_v2_clouds, bamos_masks,
                 uncertain=len(bamos_masks) != detections.num_detections)
+
+        # M-D2 two-tier clue ingestion + negative-view lifecycle update
+        nbv_sv = getattr(self, "_nbv_planner", None)
+        if (
+            nbv_sv is not None
+            and getattr(getattr(nbv_sv, "config", None), "use_verify", False)
+            and getattr(self, "_compute_frontiers", False)
+        ):
+            weak_3d: List[Tuple[np.ndarray, float, str]] = []
+            d_img = depth.squeeze(-1) if depth.ndim == 3 else depth
+            h_img, w_img = d_img.shape[:2]
+            for bx, sc, _ph in getattr(self, "_last_weak_detections", []):
+                x0 = max(0, min(w_img - 1, int(round(bx[0] * w_img))))
+                y0 = max(0, min(h_img - 1, int(round(bx[1] * h_img))))
+                x1 = max(x0 + 1, min(w_img, int(round(bx[2] * w_img))))
+                y1 = max(y0 + 1, min(h_img, int(round(bx[3] * h_img))))
+                # Inner 50% crop for robust median depth without extra MobileSAM call
+                mx, my = int(0.25 * (x1 - x0)), int(0.25 * (y1 - y0))
+                crop = d_img[y0 + my : max(y0 + my + 1, y1 - my), x0 + mx : max(x0 + mx + 1, x1 - mx)]
+                valid = crop[(crop > 0.01) & (crop < 0.98)]
+                if valid.size == 0:
+                    continue
+                z_m = float(np.median(valid)) * (max_depth - min_depth) + min_depth
+                if z_m < 0.8 or z_m > max_depth * 0.95:
+                    continue
+                u_c = 0.5 * (x0 + x1)
+                v_c = 0.5 * (y0 + y1)
+                # VLFM camera frame: +x forward, +y left, +z up
+                x_loc = z_m
+                y_loc = -(u_c - 0.5 * w_img) * z_m / max(fx, 1e-6)
+                z_loc = -(v_c - 0.5 * h_img) * z_m / max(fy, 1e-6)
+                pt_ep = (tf_camera_to_episodic @ np.array([x_loc, y_loc, z_loc, 1.0], dtype=float))[:3]
+                if np.all(np.isfinite(pt_ep)):
+                    weak_3d.append((pt_ep, float(sc), "weak_rgb"))
+            newly_conf = nbv_sv.observe_clues_and_negatives(
+                self._observations_cache["robot_xy"],
+                self._observations_cache["robot_heading"],
+                int(self._num_steps),
+                self._obstacle_map,
+                accepted_clouds=sv_accepted_clouds,
+                weak_centroids=weak_3d,
+            )
+            if getattr(self, "_multitarget", None) is not None:
+                for c3, cf in newly_conf:
+                    self._multitarget.register_accepted_cloud(
+                        np.asarray(c3, dtype=float).reshape(1, 3),
+                        step=int(self._num_steps),
+                        conf=float(cf),
+                    )
 
         cone_fov = get_fov(fx, depth.shape[1])
         self._object_map.update_explored(tf_camera_to_episodic, max_depth, cone_fov)

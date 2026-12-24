@@ -675,6 +675,36 @@ class AStarLookaheadNavigator:
         self._target_fallback = False
         self._active_stop = False
 
+    def align_heading(
+        self,
+        target_yaw: float,
+        current_yaw: Optional[float] = None,
+        hysteresis_deg: Optional[float] = None,
+    ) -> Tuple[Optional[int], float]:
+        """Return a discrete 30-deg turn action to align heading to target_yaw.
+
+        Uses angular hysteresis (default ``self.config.turn_threshold_deg``,
+        20 deg > 15 deg half-step) so discrete 30-deg turns converge
+        monotonically without L-R-L oscillation.
+
+        Returns ``(action, delta_rad)`` where ``action`` is ``None`` once
+        ``|delta_rad| <= hysteresis_rad``, else ``TURN_LEFT`` or ``TURN_RIGHT``.
+        """
+        yaw_now = float(self.last_heading if current_yaw is None else current_yaw)
+        delta = _wrap_angle(float(target_yaw) - yaw_now)
+        thresh_deg = (
+            float(self.config.turn_threshold_deg)
+            if hysteresis_deg is None
+            else float(hysteresis_deg)
+        )
+        half_step = 0.5 * float(self.config.turn_angle_deg)
+        if thresh_deg <= half_step:
+            thresh_deg = half_step + 5.0
+        if abs(delta) <= math.radians(thresh_deg):
+            return None, float(delta)
+        action = TURN_LEFT if delta > 0.0 else TURN_RIGHT
+        return action, float(delta)
+
     # -- blacklist / filtering -------------------------------------------
     def _prune(self, step: int) -> None:
         # Keep expired entries in history for countable events only via counters;
