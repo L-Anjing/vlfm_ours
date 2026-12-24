@@ -92,11 +92,13 @@ class ProgressMonitor:
                 geom_explored += self._sector_values(
                     e["new_explored"], None, origin, direction, radius, half, self.c) * cell_area
             if len(e["new_surface"]):
-                geom_surface += self._sector_values(
-                    e["new_surface"], None, origin, direction, radius, half, self.c) * cell_area
+                geom_surface += (
+                    self._sector_values(e["new_surface"], None, origin, direction, radius, half, self.c) * cell_area
+                )
             if len(e["e_cells"]):
-                evidence_gain += self._sector_values(
-                    e["e_cells"], e["e_delta"], origin, direction, radius, half, self.c) * cell_area
+                evidence_gain += (
+                    self._sector_values(e["e_cells"], e["e_delta"], origin, direction, radius, half, self.c) * cell_area
+                )
         geometry_gain = geom_explored + geom_surface
         # Frontier boundary advance along the tracked direction.
         frontier_hist = [h for h in track.history if h[0] <= int(step)]
@@ -117,8 +119,9 @@ class ProgressMonitor:
         approach_delta = dist_ref - dnorm
         # Repeated/necessary corridor motion along direction counts as progress.
         nav_progress = bool(
-            approach_delta >= float(cfg.approach_progress) or
-            (disp_norm >= float(cfg.min_displacement) and align / max(disp_norm, 1e-9) >= 0.5))
+            approach_delta >= float(cfg.approach_progress)
+            or (disp_norm >= float(cfg.min_displacement) and align / max(disp_norm, 1e-9) >= 0.5)
+        )
         # Instance progress (multi-instance reports inside the window).
         instance_progress = 0
         if instances_reported is not None:
@@ -132,12 +135,16 @@ class ProgressMonitor:
             # Geometry/navigation-only mode: lack of progress itself is the
             # geometric repetition criterion; no search evidence is consulted.
             repetition_sufficient = True
-        no_geometry = geometry_gain < float(cfg.min_geometry_gain) and boundary_advance < float(cfg.boundary_advance_min)
+        no_geometry = geometry_gain < float(cfg.min_geometry_gain) and boundary_advance < float(
+            cfg.boundary_advance_min
+        )
         no_evidence = (not evidence_enabled) or (evidence_gain < float(cfg.min_evidence_gain))
         no_navigation = not nav_progress
         no_instance = instance_progress == 0
         no_progress = no_geometry and no_evidence and no_navigation and no_instance
-        enough_time = elapsed >= int(cfg.min_track_steps) and window_steps >= min(int(cfg.progress_window), max(1, int(cfg.min_track_steps) - 1))
+        enough_time = elapsed >= int(cfg.min_track_steps) and window_steps >= min(
+            int(cfg.progress_window), max(1, int(cfg.min_track_steps) - 1)
+        )
         release = bool(enough_time and no_progress and repetition_sufficient)
         primary = None
         if release:
@@ -158,9 +165,14 @@ class ProgressMonitor:
             robot_displacement_m=float(disp_norm),
             direction_alignment=float(align / disp_norm) if disp_norm > 1e-9 else 0.0,
             instance_progress=int(instance_progress),
-            no_geometry=bool(no_geometry), no_evidence=bool(no_evidence),
-            no_navigation=bool(no_navigation), no_instance=bool(no_instance),
+            no_geometry=bool(no_geometry),
+            no_evidence=bool(no_evidence),
+            no_navigation=bool(no_navigation),
+            no_instance=bool(no_instance),
             repetition_sufficient=bool(repetition_sufficient),
-            elapsed_steps=int(elapsed), window_steps=int(window_steps),
-            release=release, release_primary=primary,
-            track_id=int(track.track_id))
+            elapsed_steps=int(elapsed),
+            window_steps=int(window_steps),
+            release=release,
+            release_primary=primary,
+            track_id=int(track.track_id),
+        )

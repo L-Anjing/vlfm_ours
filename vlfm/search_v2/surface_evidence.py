@@ -6,12 +6,11 @@ or occluded space.  Free space is tracked separately by the original obstacle
 map.  Q is an observation-opportunity proxy, not a calibrated detection
 probability.
 """
-from collections import OrderedDict
+
 import numpy as np
 
 
-def pixel_quality(raw_depth, pose, near, far, fx, fy, stride=1,
-                  far_fraction=0.95, cx=None, cy=None):
+def pixel_quality(raw_depth, pose, near, far, fx, fy, stride=1, far_fraction=0.95, cx=None, cy=None):
     """Project sampled valid raw-depth pixels to episodic XYZ and quality Q.
 
     Returns (xy, z, q, rows, cols, quality_terms).  Invalid/saturated depth is
@@ -52,7 +51,7 @@ def pixel_quality(raw_depth, pose, near, far, fx, fy, stride=1,
     rot = np.asarray(pose)[:3, :3]
     trans = np.asarray(pose)[:3, 3]
     world = np.stack((cam_x, cam_y, cam_z), axis=1) @ rot.T + trans
-    radial = np.sqrt(cam_x ** 2 + cam_y ** 2 + cam_z ** 2)
+    radial = np.sqrt(cam_x**2 + cam_y**2 + cam_z**2)
     dist_factor = np.clip((far_eff - radial) / max(far_eff - near, 1e-6), 0.0, 1.0)
     half_h = np.arctan(cx / fx)
     half_v = np.arctan(cy / fy)
@@ -62,11 +61,15 @@ def pixel_quality(raw_depth, pose, near, far, fx, fy, stride=1,
     av = np.cos(np.clip(th_v / half_v, 0, 1) * np.pi / 2) ** 2
     q = (dist_factor * ah * av).astype(np.float32)
     keep = np.isfinite(q) & (q > 0)
-    terms = dict(distance=dist_factor[keep] if False else dist_factor, horizontal=ah, vertical=av,
-                 radial=radial)
-    return (world[keep, :2].astype(np.float32), world[keep, 2].astype(np.float32),
-            q[keep], rr[keep], cc[keep],
-            {k: v[keep] for k, v in terms.items()})
+    terms = dict(distance=dist_factor[keep] if False else dist_factor, horizontal=ah, vertical=av, radial=radial)
+    return (
+        world[keep, :2].astype(np.float32),
+        world[keep, 2].astype(np.float32),
+        q[keep],
+        rr[keep],
+        cc[keep],
+        {k: v[keep] for k, v in terms.items()},
+    )
 
 
 def quality_from_geometry(cam_xyz, near, far, fx, fy, cx, cy, far_fraction=0.95):
@@ -93,7 +96,7 @@ class SurfaceSearchEvidence:
         self.height, self.width = grid._map.shape
         self.size = self.height
         self.ppm = float(grid.pixels_per_meter)
-        self.cell_area = 1.0 / (self.ppm ** 2)
+        self.cell_area = 1.0 / (self.ppm**2)
         self.n_bands = int(config.n_bands)
         self.band_height = float(config.band_height)
         self.flat_size = self.n_bands * self.height * self.width
@@ -165,21 +168,34 @@ class SurfaceSearchEvidence:
                 return i
         return len(self.views)
 
-    def observe(self, raw_depth, pose, near, far, fx, fy, detector_ok=True,
-                frame_id=None, episode_id=None):
+    def observe(self, raw_depth, pose, near, far, fx, fy, detector_ok=True, frame_id=None, episode_id=None):
         depth_shape = np.asarray(raw_depth).shape
-        self.obs_params = dict(height=int(depth_shape[0]), width=int(depth_shape[1]),
-                               near=float(near), far=float(far), fx=float(fx), fy=float(fy))
+        self.obs_params = dict(
+            height=int(depth_shape[0]),
+            width=int(depth_shape[1]),
+            near=float(near),
+            far=float(far),
+            fx=float(fx),
+            fy=float(fy),
+        )
         self.camera_height = float(np.asarray(pose)[2, 3])
-        self.last = dict(status="INVALID" if not detector_ok else "VALID",
-                         visible_voxels=0, new_voxels=0, improved_voxels=0,
-                         repeated_voxels=0, new_surface_cells=0,
-                         changed_cells=np.zeros(0, np.int64),
-                         changed_delta=np.zeros(0, np.float32),
-                         new_surface_cells_idx=np.zeros(0, np.int64),
-                         delta=0.0, evidence_delta=0.0, q_mean=0.0,
-                         correlated=False, view_group=None,
-                         depth_valid_fraction=self.depth_valid_fraction(raw_depth))
+        self.last = dict(
+            status="INVALID" if not detector_ok else "VALID",
+            visible_voxels=0,
+            new_voxels=0,
+            improved_voxels=0,
+            repeated_voxels=0,
+            new_surface_cells=0,
+            changed_cells=np.zeros(0, np.int64),
+            changed_delta=np.zeros(0, np.float32),
+            new_surface_cells_idx=np.zeros(0, np.int64),
+            delta=0.0,
+            evidence_delta=0.0,
+            q_mean=0.0,
+            correlated=False,
+            view_group=None,
+            depth_valid_fraction=self.depth_valid_fraction(raw_depth),
+        )
         # Current-frame Q is cleared on every frame, including invalid ones.
         if len(self._q2d_cells):
             self.q2d[self._q2d_cells] = 0.0
@@ -197,8 +213,15 @@ class SurfaceSearchEvidence:
             return self.last
         pose = np.asarray(pose, float)
         xy, z, q, rr, cc, terms = pixel_quality(
-            raw_depth, pose, float(near), float(far), float(fx), float(fy),
-            stride=self.config.pixel_stride, far_fraction=self.config.far_fraction)
+            raw_depth,
+            pose,
+            float(near),
+            float(far),
+            float(fx),
+            float(fy),
+            stride=self.config.pixel_stride,
+            far_fraction=self.config.far_fraction,
+        )
         if not len(q):
             return self.last
         # 2D current quality proxy (independent of evidence accumulation).
@@ -250,13 +273,12 @@ class SurfaceSearchEvidence:
         group = self._group_index(xy_w, yaw)
         correlated = group < len(self.views)
         if group == len(self.views):
-            self.views.append((xy_w.copy(), yaw,
-                               np.zeros(0, np.int64), np.zeros(0, np.float32)))
+            self.views.append((xy_w.copy(), yaw, np.zeros(0, np.int64), np.zeros(0, np.float32)))
         anchor, view_yaw, prev_ids, prev_q = self.views[group]
         old = np.zeros(len(ids), np.float32)
         if len(prev_ids):
             pos = np.searchsorted(prev_ids, ids)
-            inb = (pos < len(prev_ids))
+            inb = pos < len(prev_ids)
             inb[inb] &= prev_ids[pos[inb]] == ids[inb]
             old[inb] = prev_q[pos[inb]]
         gain = np.maximum(q - old, 0.0).astype(np.float32)
@@ -277,8 +299,7 @@ class SurfaceSearchEvidence:
             self.emax[ids] = np.maximum(self.emax[ids], q)
         else:  # accumulated: 1 - prod_g (1 - q_g); replace improved factor in same group.
             denom = np.where(old < 1.0 - 1e-6, 1.0 - old, 1.0)
-            step = np.where(old < 1.0 - 1e-6,
-                            (1.0 - self.eacc[ids]) * gain / denom, 0.0)
+            step = np.where(old < 1.0 - 1e-6, (1.0 - self.eacc[ids]) * gain / denom, 0.0)
             self.eacc[ids] = np.clip(self.eacc[ids] + step.astype(np.float32), 0.0, 1.0)
         active = self.active_flat()
         e_after = active[ids].astype(np.float32)
@@ -310,8 +331,10 @@ class SurfaceSearchEvidence:
         improved_vox = (~new_vox) & changed_vox
         repeated_vox = (~new_vox) & (~changed_vox)
         self.last = dict(
-            status="VALID", visible_voxels=int(len(ids)),
-            new_voxels=int(new_vox.sum()), improved_voxels=int(improved_vox.sum()),
+            status="VALID",
+            visible_voxels=int(len(ids)),
+            new_voxels=int(new_vox.sum()),
+            improved_voxels=int(improved_vox.sum()),
             repeated_voxels=int(repeated_vox.sum()),
             new_surface_cells=int(len(new_surface_cells)),
             changed_cells=changed_cells.astype(np.int64),
@@ -319,8 +342,11 @@ class SurfaceSearchEvidence:
             new_surface_cells_idx=new_surface_cells.astype(np.int64),
             delta=float(len(new_surface_cells) * self.cell_area),
             evidence_delta=float(changed_delta.sum() * self.cell_area),
-            q_mean=float(q.mean()), correlated=bool(correlated), view_group=int(group),
-            depth_valid_fraction=self.depth_valid_fraction(raw_depth))
+            q_mean=float(q.mean()),
+            correlated=bool(correlated),
+            view_group=int(group),
+            depth_valid_fraction=self.depth_valid_fraction(raw_depth),
+        )
         return self.last
 
     def _xy_to_cell(self, xy):

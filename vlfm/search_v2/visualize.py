@@ -3,6 +3,7 @@
 Rendered from live policy state after each environment step; no GT is read and
 no policy decision is affected.
 """
+
 import os
 
 import cv2
@@ -17,7 +18,7 @@ def _map_view(array, grid, robot_xy, colormap=None, peak=None, out_size=(320, 24
     col, row = int(px[0]), int(px[1])
     r0 = int(np.clip(row - half, 0, size - 2 * half))
     c0 = int(np.clip(col - half, 0, size - 2 * half))
-    crop = np.asarray(array)[r0:r0 + 2 * half, c0:c0 + 2 * half]
+    crop = np.asarray(array)[r0 : r0 + 2 * half, c0 : c0 + 2 * half]
     if crop.ndim == 2:
         if colormap is not None:
             a = crop.astype(np.float32)
@@ -99,8 +100,16 @@ def _draw_markers(tile, geom, grid, controller, policy, trajectory, heavy=True):
             cx, cy = int(round(x[0])), int(round(y[0]))
             color = (255, 220, 40) if h.reported else (40, 220, 255)
             cv2.circle(tile, (cx, cy), 7, color, 2, cv2.LINE_AA)
-            cv2.putText(tile, f"#{h.instance_id}" + ("R" if h.reported else ""),
-                        (cx + 6, cy - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1, cv2.LINE_AA)
+            cv2.putText(
+                tile,
+                f"#{h.instance_id}" + ("R" if h.reported else ""),
+                (cx + 6, cy - 5),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
     return tile
 
 
@@ -109,8 +118,9 @@ def _label(tile, text):
     cv2.putText(tile, text, (4, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (238, 244, 255), 1, cv2.LINE_AA)
 
 
-def _tile_from_array(array, grid, robot_xy, title, colormap=None, peak=None, controller=None,
-                     policy=None, trajectory=None):
+def _tile_from_array(
+    array, grid, robot_xy, title, colormap=None, peak=None, controller=None, policy=None, trajectory=None
+):
     base, geom = _map_view(array, grid, robot_xy, colormap=colormap, peak=peak)
     if controller is not None or policy is not None:
         _draw_markers(base, geom, grid, controller, policy, trajectory)
@@ -146,8 +156,9 @@ def render_frame(policy, rgb, step, action=None, evaluation_capture=None, trajec
                     if rec.get("instance_id") is not None:
                         label = f"#{rec['instance_id']}" + ("R" if rec.get("report_id") is not None else "")
                 cv2.rectangle(left, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(left, label, (x1 + 2, max(12, y1 - 4)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+                cv2.putText(
+                    left, label, (x1 + 2, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA
+                )
         canvas[0:480, 0:640] = left
     grid = policy._obstacle_map
     controller = getattr(policy, "_search_v2", None)
@@ -175,17 +186,50 @@ def render_frame(policy, rgb, step, action=None, evaluation_capture=None, trajec
     else:
         evidence = np.zeros((size, size), np.float32)
         qcur = np.zeros((size, size), np.float32)
-    t1 = _tile_from_array(obst, grid, robot_xy, "Obstacle map | cyan path | gray frontiers | green current | red X released | cyan # instance",
-                          None, None, controller, policy, trajectory if trajectory is not None else (controller.path if controller else None))
-    t2 = _tile_from_array(semantic, grid, robot_xy, "Original VLFM semantic value map",
-                          cv2.COLORMAP_INFERNO, semantic_peak, controller, policy,
-                          trajectory if trajectory is not None else (controller.path if controller else None))
-    t3 = _tile_from_array(evidence, grid, robot_xy, "Surface-aware search evidence E",
-                          cv2.COLORMAP_VIRIDIS, 1.0, controller, policy,
-                          trajectory if trajectory is not None else (controller.path if controller else None))
-    t4 = _tile_from_array(qcur, grid, robot_xy, "Current surface Q",
-                          cv2.COLORMAP_MAGMA, 1.0, controller, policy,
-                          trajectory if trajectory is not None else (controller.path if controller else None))
+    t1 = _tile_from_array(
+        obst,
+        grid,
+        robot_xy,
+        "Obstacle map | cyan path | gray frontiers | green current | red X released | cyan # instance",
+        None,
+        None,
+        controller,
+        policy,
+        trajectory if trajectory is not None else (controller.path if controller else None),
+    )
+    t2 = _tile_from_array(
+        semantic,
+        grid,
+        robot_xy,
+        "Original VLFM semantic value map",
+        cv2.COLORMAP_INFERNO,
+        semantic_peak,
+        controller,
+        policy,
+        trajectory if trajectory is not None else (controller.path if controller else None),
+    )
+    t3 = _tile_from_array(
+        evidence,
+        grid,
+        robot_xy,
+        "Surface-aware search evidence E",
+        cv2.COLORMAP_VIRIDIS,
+        1.0,
+        controller,
+        policy,
+        trajectory if trajectory is not None else (controller.path if controller else None),
+    )
+    t4 = _tile_from_array(
+        qcur,
+        grid,
+        robot_xy,
+        "Current surface Q",
+        cv2.COLORMAP_MAGMA,
+        1.0,
+        controller,
+        policy,
+        trajectory if trajectory is not None else (controller.path if controller else None),
+    )
     canvas[0:240, 640:960] = t1
     canvas[0:240, 960:1280] = t2
     canvas[240:480, 640:960] = t3
@@ -228,22 +272,32 @@ def render_frame(policy, rgb, step, action=None, evaluation_capture=None, trajec
             reason_detail = f"release:{release.get('reason','')} " + reason_detail
         sem_text = f"{float(sem_score):.3f}" if isinstance(sem_score, (int, float)) else "N/A"
         lines = [
-            f"{group} | step {step} | {mode} | action {action_val} | {category} | reported {reported if reported is not None else 'N/A'}",
-            f"semantic {sem_text} | D {d_text} | remaining E {e_text} | dGeom {float(geom_prog or 0):.3f} m2 | dEv {float(ev_prog or 0):.3f}",
-            f"{decision_tag} ({reason}) | {reason_detail} | track #{chosen.get('track_id','-')} | suppressed {len(controller.released)} | resets {row.get('pointnav_reset_count', 0)}",
+            (
+                f"{group} | step {step} | {mode} | action {action_val} | {category} | reported"
+                f" {reported if reported is not None else 'N/A'}"
+            ),
+            (
+                f"semantic {sem_text} | D {d_text} | remaining E {e_text} | dGeom {float(geom_prog or 0):.3f} m2 | dEv"
+                f" {float(ev_prog or 0):.3f}"
+            ),
+            (
+                f"{decision_tag} ({reason}) | {reason_detail} | track #{chosen.get('track_id','-')} | suppressed"
+                f" {len(controller.released)} | resets {row.get('pointnav_reset_count', 0)}"
+            ),
             "Real closed-loop record; online policy uses no GT. Q/E are uncalibrated observation-opportunity proxies.",
         ]
     else:
         object_map = getattr(policy, "_object_map", None)
-        detected = (object_map.has_object(category)
-                    if object_map is not None and category else "N/A")
+        detected = object_map.has_object(category) if object_map is not None and category else "N/A"
         lines = [
-            f"{group}  |  step {step}  |  mode {mode}  |  action {action_val}  |  category {category}  |  original VLFM",
+            (
+                f"{group}  |  step {step}  |  mode {mode}  |  action {action_val}  |  category {category}  |  original"
+                " VLFM"
+            ),
             f"Target detected (online memory): {detected}  |  real closed-loop record",
             "Original obstacle/semantic maps unchanged; no search evidence map in this group.",
             "Online policy uses no GT.",
         ]
     for i, line in enumerate(lines):
-        cv2.putText(panel, line, (12, 26 + i * 32), cv2.FONT_HERSHEY_SIMPLEX, 0.56,
-                    (236, 244, 255), 1, cv2.LINE_AA)
+        cv2.putText(panel, line, (12, 26 + i * 32), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (236, 244, 255), 1, cv2.LINE_AA)
     return canvas

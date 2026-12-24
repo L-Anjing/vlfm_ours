@@ -6,11 +6,11 @@ behind the eligible set when its predicted re-observable known surfaces have
 sufficient support, high repetition, low remaining evidence gap, and no large
 unexplored opening (which preserves high-value doorways into unknown rooms).
 """
+
 import numpy as np
 
 
-def rank_candidates(base_points, base_values, features, suppressed, config,
-                    evidence_enabled, execute_active=True):
+def rank_candidates(base_points, base_values, features, suppressed, config, evidence_enabled, execute_active=True):
     n = len(base_points)
     suppressed = np.asarray(suppressed, bool) if suppressed is not None else np.zeros(n, bool)
     has_features = features is not None and len(features) == n
@@ -48,12 +48,27 @@ def rank_candidates(base_points, base_values, features, suppressed, config,
     record = dict(
         candidate_xy=np.asarray(base_points).round(4).tolist(),
         candidate_value=[round(float(v), 6) for v in base_values],
-        features=[dict((k, (round(v, 5) if isinstance(v, (float, np.floating)) else v))
-                       for k, v in (f or {}).items() if k in (
-                           "valid", "support_m2", "support_voxels", "repetition_D",
-                           "remaining_G_m2", "unknown_boundary_m", "unknown_boundary_cells",
-                           "redundant", "reason", "approach", "yaw"))
-                  for f in (features or [None] * n)],
+        features=[
+            dict(
+                (k, (round(v, 5) if isinstance(v, (float, np.floating)) else v))
+                for k, v in (f or {}).items()
+                if k
+                in (
+                    "valid",
+                    "support_m2",
+                    "support_voxels",
+                    "repetition_D",
+                    "remaining_G_m2",
+                    "unknown_boundary_m",
+                    "unknown_boundary_cells",
+                    "redundant",
+                    "reason",
+                    "approach",
+                    "yaw",
+                )
+            )
+            for f in (features or [None] * n)
+        ],
         redundant=[bool(x) for x in redundant],
         suppressed=[bool(x) for x in suppressed],
         eligible=[int(x) for x in eligible],
@@ -71,6 +86,8 @@ def rank_candidates(base_points, base_values, features, suppressed, config,
         top_geometry_only=0 if n else None,
         top_unknown_boundary_only=(
             int(np.argmax([float((f or {}).get("unknown_boundary_m", 0.0)) for f in features]))
-            if (has_features and n) else (0 if n else None)),
+            if (has_features and n)
+            else (0 if n else None)
+        ),
     )
     return ordered_points, ordered_values, record
