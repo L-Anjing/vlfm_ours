@@ -58,9 +58,13 @@ RGB-D Observation (t)
   - `--global-nav {pointnav,astar_lookahead}` (default: `pointnav`)
   - `--multitarget-no-stop` — enable 500-step continuous multi-target protocol
   - `--save-debug` — optional raw per-step debug traces (default: `False`)
-  - `--save-videos` / `--video-episodes` — optional representative MP4 generation
-- **Lean Canonical Output Contract**:
-  Every paired experiment writes only: `manifest.json`, `summary.json`, `episodes.csv`, `recall_curves.csv`, and typical replay `videos/*.mp4`.
+  - `--no-post-eval` — opt out of automatic per-method offline GT evaluation & Best/Worst MP4 generation (enabled by default)
+  - `--no-videos` — opt out of automatic Best/Worst MP4 rendering while keeping offline GT evaluation
+- **Incremental Evaluation & Visualization Standard**:
+  Every closed-loop method run automatically triggers `scripts/eval/post_eval_method.py` upon completion: independent offline GT evaluation (`summary.json`, `episodes.csv`, `recall_curves.csv`), immediate metric reporting, automatic within-method Best/Worst **compact 3-panel + HUD + legend diagnostic MP4** generation (`scripts/eval/diagnostic_video_renderer.py`, convention `compact-3panel-hud-legend-v2`, 1728x576: Left=RGB+GT/detections, Center=white-background causal BEV exploration/navigation map, Right=dense causal spatial-memory/marginal-gain heatmap with fixed `[0, 1]` colorbar, Bottom=two-row decision/gain/stats HUD plus mandatory fully-visible symbol legend), integrity verification, and absolute MP4 path reporting. Standalone recovery/re-rendering:
+  ```bash
+  PYTHONPATH="$PWD" /home/carl/miniforge3/envs/vlfm/bin/python scripts/eval/post_eval_method.py --run-dir <METHOD_RUN_DIR>
+  ```
 
 ---
 

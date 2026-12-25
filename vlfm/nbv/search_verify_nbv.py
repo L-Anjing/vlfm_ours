@@ -175,6 +175,8 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
                 kwargs[field_k] = float(os.environ[env_k])
         if "delta_switch" in kwargs:
             kwargs["lifecycle"] = GoalLifecycleConfig(delta_switch=float(kwargs["delta_switch"]))
+        if os.environ.get("VLFM_SV_DISABLE_LOCAL_REOBS", "0").strip().lower() in ("1", "true", "yes", "on"):
+            kwargs["local_min_step"] = 999999
         return cls(**kwargs)
 
     @property
