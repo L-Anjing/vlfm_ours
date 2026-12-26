@@ -54,6 +54,21 @@ from vlfm.nbv.refbelief_lite import (
     ray_clear_of_obstacles,
     snap_yaw_discrete,
 )
+from vlfm.nbv.target_visibility import (
+    estimate_target_footprint_cells,
+    predict_target_view_quality,
+    ray_target_aware_visible,
+)
+from vlfm.nbv.trajectory_search import (
+    construct_rejoin_trajectory,
+    estimate_action_cost,
+    evaluate_counterfactual_gain,
+    evaluate_instance_gain,
+    evaluate_spatial_gain,
+    evaluate_trajectory_gain,
+    predict_action_trajectory,
+    select_rejoin_state,
+)
 
 SEARCH_VERIFY_MODES = (
     "spatialnav_style",
@@ -149,6 +164,23 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
     suppress_cooldown_steps: int = 40
     suppress_radius_m: float = 0.75
 
+    # Phase 1 & Phase 2 research ablation switches (all default to exact Phase 0 frozen behavior)
+    variant_name: str = ""
+    use_target_aware_visibility: bool = False        # D2-VisFix, F1-F3
+    spatial_gain_mode: str = "legacy_boundary_10x"   # "legacy_boundary_10x" | "expected_area" (E0-E3, F1-F3)
+    ell_unknown_m: float = 1.2                       # E0 expected unknown visibility penetration depth (m)
+    use_discrete_action_cost: bool = False           # E1-E3, F1-F3
+    lambda_cost_per_action: float = 0.008            # E1-E3, F1-F3 shared cost weight per discrete action
+    use_trajectory_gain: bool = False                # E2-E3, F1-F3
+    global_prefix_max_actions: int = 10              # E2-E3 bounded near-term prefix actions for global routes
+    use_counterfactual_decision: bool = False        # E3, F3 progress-aligned counterfactual local-vs-global
+    rejoin_arc_length_m: float = 2.5                 # E3, F3 physical arc length to rejoin state s_rejoin
+    counterfactual_tol: float = 1e-4                 # E3, F3 minimum net Delta_J acceptance threshold
+    episode_budget_steps: int = 500
+    passive_instance_memory: bool = False            # F1 passive multi-view instance memory (zero nav impact)
+    verify_gain_mode: str = "legacy_novelty"         # "legacy_novelty" | "quality_marginal" (F2, F3)
+    unified_counterfactual_verify: bool = False      # F3 joint pi_0 vs pi_s vs pi_v without verify preemption
+
     def __post_init__(self) -> None:
         if self.exploration_mode not in SEARCH_VERIFY_MODES:
             raise ValueError(f"Unsupported search-verify mode: {self.exploration_mode}")
@@ -158,11 +190,99 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
             raise ValueError("local_max_actions must be in [1, 6]")
         if self.sn_c_max <= 1.0:
             raise ValueError("sn_c_max must be > 1.0")
+        if self.spatial_gain_mode not in ("legacy_boundary_10x", "expected_area"):
+            raise ValueError(f"Unsupported spatial_gain_mode: {self.spatial_gain_mode}")
+        if self.verify_gain_mode not in ("legacy_novelty", "quality_marginal"):
+            raise ValueError(f"Unsupported verify_gain_mode: {self.verify_gain_mode}")
+
+    @classmethod
+    def from_variant(cls, variant: str, global_nav: str = "pointnav", **overrides: Any) -> "SearchVerifyConfig":
+        """Construct an explicit, reproducible ablation config for Phase 1 & Phase 2."""
+        v = variant.strip().lower()
+        presets: Dict[str, Dict[str, Any]] = {
+            "d2_visfix": dict(
+                exploration_mode="search_verify_full",
+                use_target_aware_visibility=True,
+            ),
+            "e0_off": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+                local_min_step=999999,
+            ),
+            "e0_on": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+            ),
+            "e1": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+                use_discrete_action_cost=True,
+            ),
+            "e2": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+                use_discrete_action_cost=True,
+                use_trajectory_gain=True,
+            ),
+            "e3": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+                use_discrete_action_cost=True,
+                use_trajectory_gain=True,
+                use_counterfactual_decision=True,
+            ),
+            "f1": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+                use_discrete_action_cost=True,
+                use_trajectory_gain=True,
+                use_counterfactual_decision=True,
+                use_target_aware_visibility=True,
+                passive_instance_memory=True,
+            ),
+            "f2": dict(
+                exploration_mode="search_verify_full",
+                spatial_gain_mode="expected_area",
+                use_discrete_action_cost=True,
+                use_trajectory_gain=True,
+                use_counterfactual_decision=True,
+                use_target_aware_visibility=True,
+                verify_gain_mode="quality_marginal",
+            ),
+            "f3": dict(
+                exploration_mode="search_verify_full",
+                spatial_gain_mode="expected_area",
+                use_discrete_action_cost=True,
+                use_trajectory_gain=True,
+                use_counterfactual_decision=True,
+                use_target_aware_visibility=True,
+                verify_gain_mode="quality_marginal",
+                unified_counterfactual_verify=True,
+            ),
+        }
+        if v not in presets:
+            raise ValueError(f"Unknown VLFM_SV_VARIANT '{variant}'. Valid: {sorted(presets.keys())}")
+        kw: Dict[str, Any] = dict(presets[v], global_nav_backend=global_nav, variant_name=v)
+        kw.update(overrides)
+        return cls(**kw)
 
     @classmethod
     def from_env(cls) -> "SearchVerifyConfig":
-        mode = os.environ.get("VLFM_EXPLORATION_MODE", "search_verify_full").strip().lower()
         global_nav = os.environ.get("VLFM_NBV_GLOBAL_NAV", "pointnav").strip().lower()
+        variant = os.environ.get("VLFM_SV_VARIANT", "").strip().lower()
+        if variant:
+            extra: Dict[str, Any] = {}
+            if os.environ.get("VLFM_SV_DISABLE_LOCAL_REOBS", "0").strip().lower() in ("1", "true", "yes", "on"):
+                extra["local_min_step"] = 999999
+            if os.environ.get("VLFM_SV_ELL_UNKNOWN"):
+                extra["ell_unknown_m"] = float(os.environ["VLFM_SV_ELL_UNKNOWN"])
+            if os.environ.get("VLFM_SV_LAMBDA_ACT"):
+                extra["lambda_cost_per_action"] = float(os.environ["VLFM_SV_LAMBDA_ACT"])
+            if os.environ.get("VLFM_SV_F1_DISABLE_CF", "0").strip().lower() in ("1", "true", "yes", "on"):
+                extra["use_counterfactual_decision"] = False
+            return cls.from_variant(variant, global_nav=global_nav, **extra)
+
+        mode = os.environ.get("VLFM_EXPLORATION_MODE", "search_verify_full").strip().lower()
         kwargs: Dict[str, Any] = dict(exploration_mode=mode, global_nav_backend=global_nav)
         for env_k, field_k in [
             ("VLFM_SV_ALPHA_0", "alpha_0"),
@@ -193,7 +313,12 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
 
     @property
     def use_verify(self) -> bool:
-        return self.exploration_mode == "search_verify_full"
+        return self.exploration_mode == "search_verify_full" and not self.passive_instance_memory
+
+    @property
+    def track_instance_memory(self) -> bool:
+        """True in D2/F2/F3 (active verification) AND F1 (passive instance memory)."""
+        return self.exploration_mode == "search_verify_full" or self.passive_instance_memory
 
     @property
     def use_historical_waypoints(self) -> bool:
@@ -311,6 +436,9 @@ class TargetHypothesis:
     last_pos_step: int
     pos_views: List[Tuple[np.ndarray, float]] = field(default_factory=list)
     neg_views: List[Tuple[np.ndarray, float]] = field(default_factory=list)
+    pos_qualities: List[float] = field(default_factory=list)
+    neg_qualities: List[float] = field(default_factory=list)
+    cloud_xy: Optional[np.ndarray] = None
     pos_evidence: float = 0.0
     neg_evidence: float = 0.0
     positive_views: int = 1
@@ -432,6 +560,43 @@ class VerificationManager:
                 best_h = h
         return best_h
 
+    def _predict_view_q(
+        self,
+        target_xy: Sequence[float],
+        cam_xy: Sequence[float],
+        cam_yaw: float,
+        occupied: Optional[np.ndarray],
+        ppm: float,
+        origin: int,
+        cloud_xy: Optional[np.ndarray] = None,
+    ) -> float:
+        if self.config.use_target_aware_visibility:
+            return predict_target_view_quality(
+                target_xy,
+                cam_xy,
+                cam_yaw,
+                self.config.sensor,
+                occupied=occupied,
+                ppm=ppm,
+                origin=origin,
+                cloud_points_xy=cloud_xy,
+            )
+        return predict_single_view_quality(
+            target_xy, cam_xy, cam_yaw, self.config.sensor, occupied=occupied, ppm=ppm, origin=origin
+        )
+
+    @staticmethod
+    def _merge_cloud_xy(existing: Optional[np.ndarray], new_pts: Optional[np.ndarray], max_pts: int = 32) -> Optional[np.ndarray]:
+        if new_pts is None or len(new_pts) == 0:
+            return existing
+        arr = np.asarray(new_pts, dtype=float).reshape(-1, 2)
+        if existing is not None and len(existing) > 0:
+            arr = np.vstack([existing, arr])
+        if len(arr) > max_pts:
+            idx = np.linspace(0, len(arr) - 1, max_pts, dtype=int)
+            arr = arr[idx]
+        return arr.copy()
+
     def ingest_clue(
         self,
         centroid_3d: Sequence[float],
@@ -444,19 +609,20 @@ class VerificationManager:
         ppm: float = 20.0,
         origin: int = 500,
         source: str = "rgb",
+        cloud_points_xy: Optional[np.ndarray] = None,
     ) -> Tuple[TargetHypothesis, bool]:
         """Ingest a target clue using continuous parallax novelty discounting (no time shortcuts)."""
         c3 = np.asarray(centroid_3d, dtype=float).reshape(3)
         cxy = np.asarray(cam_xy, dtype=float).reshape(2)
-        q_view = predict_single_view_quality(
-            c3[:2], cxy, cam_yaw, self.config.sensor, occupied=occupied, ppm=ppm, origin=origin
-        )
+        matched = self._find_match(c3)
+        eff_cloud = self._merge_cloud_xy(matched.cloud_xy if matched is not None else None, cloud_points_xy)
+        q_view = self._predict_view_q(c3[:2], cxy, cam_yaw, occupied, ppm, origin, cloud_xy=eff_cloud)
         if q_view <= 0.0:
             dist = float(np.linalg.norm(c3[:2] - cxy))
             q_view = max(0.05, min(0.45, math.exp(-0.5 * ((dist - self.config.sensor.optimal_range_m) / 1.5) ** 2)))
 
-        matched = self._find_match(c3)
         if matched is not None:
+            matched.cloud_xy = eff_cloud
             phi = azimuth_angle(matched.centroid_3d[:2], cxy)
             matched.max_conf = max(matched.max_conf, float(conf))
             matched.max_pos_quality = max(matched.max_pos_quality, q_view)
@@ -470,6 +636,7 @@ class VerificationManager:
                     matched.centroid_3d = (matched.centroid_3d * n + c3) / float(n + 1)
                     matched.positive_views = n + 1
                     matched.pos_views.append((cxy.copy(), phi))
+                    matched.pos_qualities.append(float(q_view))
                 matched.weight = 0.0
                 return matched, False
 
@@ -482,6 +649,7 @@ class VerificationManager:
                     matched.confirm_step = int(step)
                     matched.centroid_3d = c3.copy()
                     matched.pos_views.append((cxy.copy(), phi))
+                    matched.pos_qualities.append(float(q_view))
                     matched.positive_views += 1
                     matched.pos_evidence += q_view
                     return matched, True
@@ -497,6 +665,7 @@ class VerificationManager:
                 matched.centroid_3d = (matched.centroid_3d * n + c3) / float(n + 1)
                 matched.positive_views = n + 1
                 matched.pos_views.append((cxy.copy(), phi))
+                matched.pos_qualities.append(float(q_view))
 
             # Strict promotion: either high-tier clear view, OR real-parallax accumulated evidence
             # with high-tier or clear quality (stationary frames have d_nov == 0 and CANNOT promote)
@@ -524,6 +693,8 @@ class VerificationManager:
                 first_step=int(step),
                 last_pos_step=int(step),
                 pos_views=[(cxy.copy(), phi0)],
+                pos_qualities=[float(q_view)],
+                cloud_xy=eff_cloud,
                 pos_evidence=float(q_view),
                 positive_views=1,
                 max_conf=float(conf),
@@ -545,6 +716,8 @@ class VerificationManager:
             first_step=int(step),
             last_pos_step=int(step),
             pos_views=[(cxy.copy(), phi0)],
+            pos_qualities=[float(q_view)],
+            cloud_xy=eff_cloud,
             pos_evidence=float(q_view),
             positive_views=1,
             max_conf=float(conf),
@@ -572,8 +745,8 @@ class VerificationManager:
         for h in self.hypotheses:
             if h.status != "SUSPECTED" or h.last_pos_step == int(step):
                 continue
-            q_now = predict_single_view_quality(
-                h.centroid_3d[:2], cxy, cam_yaw, self.config.sensor, occupied=occupied, ppm=ppm, origin=origin
+            q_now = self._predict_view_q(
+                h.centroid_3d[:2], cxy, cam_yaw, occupied, ppm, origin, cloud_xy=h.cloud_xy
             )
             if q_now < self.config.hyp_confirm_quality:
                 continue
@@ -585,6 +758,7 @@ class VerificationManager:
             if d_nov >= 0.15 or not h.neg_views:
                 h.negative_views += 1
                 h.neg_views.append((cxy.copy(), phi))
+                h.neg_qualities.append(float(q_now))
             if h.neg_evidence >= self.config.hyp_neg_reject_evidence:
                 h.status = "REJECTED"
                 h.weight = 0.0
@@ -602,25 +776,45 @@ class VerificationManager:
         step: Optional[int] = None,
         allowed_hyp_ids: Optional[Set[int]] = None,
     ) -> Tuple[float, Optional[int]]:
-        """Compute G_verify(v) = sum_h W_h * Q_hat(h|v) * (1 - max_j rho(v, v_j)) and best hyp_id."""
+        """Compute G_verify(v): legacy Q_pred*(1-max_rho) or F2 quality_marginal max(0, Q_pred - max_i Q_i*rho)."""
         cxy = np.asarray(cam_xy, dtype=float).reshape(2)
         total = 0.0
         best_hyp_id: Optional[int] = None
         best_contrib = 0.0
         pool = self.eligible_suspected(step) if step is not None else self.suspected()
+        quality_marginal = self.config.verify_gain_mode == "quality_marginal"
+        inv_2s_phi = 0.5 / max(self._sigma_phi_rad, 1e-6) ** 2
+        inv_2s_pos = 0.5 / max(self._sigma_pos_m, 1e-6) ** 2
+
         for h in pool:
             if allowed_hyp_ids is not None and h.hyp_id not in allowed_hyp_ids:
                 continue
-            q_hat = predict_single_view_quality(
-                h.centroid_3d[:2], cxy, cam_yaw, self.config.sensor, occupied=occupied, ppm=ppm, origin=origin
+            q_hat = self._predict_view_q(
+                h.centroid_3d[:2], cxy, cam_yaw, occupied, ppm, origin, cloud_xy=h.cloud_xy
             )
             if q_hat <= 0.0:
                 continue
             phi = azimuth_angle(h.centroid_3d[:2], cxy)
             all_views = h.pos_views + h.neg_views
-            rho = viewpoint_correlation(cxy, phi, all_views, self._sigma_phi_rad, self._sigma_pos_m)
-            d_nov = max(0.0, 1.0 - rho)
-            contrib = float(h.weight) * q_hat * d_nov
+            if quality_marginal:
+                all_qs = list(h.pos_qualities) + list(h.neg_qualities)
+                if len(all_qs) < len(all_views):
+                    all_qs.extend([float(h.max_pos_quality)] * (len(all_views) - len(all_qs)))
+                max_eff_prior = 0.0
+                for (p_prev, phi_prev), q_prev in zip(all_views, all_qs):
+                    d_ang = _wrap_angle(phi - phi_prev)
+                    d_pos2 = float(np.sum((cxy - p_prev) ** 2))
+                    rho_i = math.exp(-d_ang * d_ang * inv_2s_phi) * math.exp(-d_pos2 * inv_2s_pos)
+                    eff = float(q_prev) * rho_i
+                    if eff > max_eff_prior:
+                        max_eff_prior = eff
+                contrib = float(h.weight) * max(0.0, q_hat - max_eff_prior)
+            else:
+                rho = viewpoint_correlation(cxy, phi, all_views, self._sigma_phi_rad, self._sigma_pos_m)
+                d_nov = max(0.0, 1.0 - rho)
+                contrib = float(h.weight) * q_hat * d_nov
+            if contrib <= 0.0:
+                continue
             total += contrib
             if contrib > best_contrib:
                 best_contrib = contrib
@@ -668,7 +862,14 @@ class VerificationManager:
                 if (1.0 - rho) < 0.25:
                     continue
                 h_rc = safe_grid.xy_to_cell(hxy)
-                if not ray_clear_of_obstacles(occupied, cc, h_rc):
+                if self.config.use_target_aware_visibility:
+                    owned = estimate_target_footprint_cells(
+                        hxy, occupied, safe_grid.ppm, safe_grid.origin, cloud_points_xy=hyp.cloud_xy
+                    )
+                    vis_ok, _ = ray_target_aware_visible(occupied, cc, h_rc, target_owned_cells=owned)
+                    if not vis_ok:
+                        continue
+                elif not ray_clear_of_obstacles(occupied, cc, h_rc):
                     continue
                 aim_yaw = snap_yaw_discrete(math.atan2(hxy[1] - cand_xy[1], hxy[0] - cand_xy[0]))
                 probes.append((cand_xy, aim_yaw, cand_xy.copy(), hyp.hyp_id))
@@ -1058,8 +1259,8 @@ class SearchVerifyNBVPlanner:
         accepted_clouds: Sequence[Tuple[np.ndarray, float]],
         weak_centroids: Sequence[Tuple[np.ndarray, float, str]] = (),
     ) -> List[Tuple[np.ndarray, float]]:
-        """M-D2 two-tier clue ingestion + negative-view update (never called in M-D1 / M-SN)."""
-        if not self.config.use_verify:
+        """Two-tier clue ingestion + negative-view update (active in D2/F2/F3 and passive in F1)."""
+        if not self.config.track_instance_memory:
             return []
         occ = np.asarray(getattr(obstacle_map, "_map"), dtype=bool)
         origin_arr = getattr(obstacle_map, "_episode_pixel_origin", None)
@@ -1075,7 +1276,8 @@ class SearchVerifyNBVPlanner:
                     c3 = np.median(pts, axis=0)
                     hyp, is_conf = self.verify_mgr.ingest_clue(
                         c3, float(conf), cam_xy, cam_yaw, int(step),
-                        is_high_tier=True, occupied=occ, ppm=self.ppm, origin=origin, source="rgb"
+                        is_high_tier=True, occupied=occ, ppm=self.ppm, origin=origin,
+                        source="rgb", cloud_points_xy=pts[:, :2],
                     )
                     if is_conf:
                         newly_confirmed.append((hyp.centroid_3d.copy(), float(hyp.max_conf)))
@@ -1091,7 +1293,7 @@ class SearchVerifyNBVPlanner:
         self.verify_mgr.update_negative_observations(cam_xy, cam_yaw, int(step), occ, self.ppm, origin)
 
         # Subsystem B: Immediate early termination of local_verify queue if target hyp resolved
-        if self._local_active and self._local_kind == "local_verify":
+        if self.config.use_verify and self._local_active and self._local_kind == "local_verify":
             h_tgt = self.verify_mgr.get_hypothesis(self._local_target_hyp_id)
             if h_tgt is None or h_tgt.status != "SUSPECTED":
                 self._finish_local_maneuver(int(step))
@@ -1160,9 +1362,29 @@ class SearchVerifyNBVPlanner:
         step: Optional[int] = None,
         allowed_hyp_ids: Optional[Set[int]] = None,
     ) -> Tuple[float, float, float, int, int, Optional[int]]:
-        g_search, n_k, n_u = evaluate_search_marginal_raycast(
-            pose_xy, yaw, occupied, explored, q_best, val_2d, ppm, origin, self.config, sn_remain=sn_rem
-        )
+        if self.config.spatial_gain_mode == "expected_area" and not self.config.is_spatialnav_style:
+            g_search, _gk, _gu, n_k, n_u = evaluate_spatial_gain(
+                pose_xy,
+                yaw,
+                occupied,
+                explored,
+                q_best,
+                val_2d,
+                ppm,
+                origin,
+                self.config.sensor,
+                alpha_0=self.config.alpha_0,
+                alpha_1=self.config.alpha_1,
+                use_semantics=self.config.use_semantics,
+                decay_length_m=self.config.decay_length_m,
+                n_rays=self.config.n_rays,
+                ray_step_m=self.config.ray_step_m,
+                ell_unknown_m=self.config.ell_unknown_m,
+            )
+        else:
+            g_search, n_k, n_u = evaluate_search_marginal_raycast(
+                pose_xy, yaw, occupied, explored, q_best, val_2d, ppm, origin, self.config, sn_remain=sn_rem
+            )
         if self.config.use_verify and (allowed_hyp_ids is None or len(allowed_hyp_ids) > 0):
             g_verify, best_hid = self.verify_mgr.evaluate_verify_gain(
                 pose_xy, yaw, occupied=occupied, ppm=ppm, origin=origin, step=step, allowed_hyp_ids=allowed_hyp_ids
@@ -1195,7 +1417,7 @@ class SearchVerifyNBVPlanner:
 
         start_xy = np.asarray(robot_xy, dtype=float).reshape(2)
         start_h = float(heading)
-        q: deque = deque([(start_xy, start_h, ())])
+        q: deque = deque([(start_xy, start_h, (), ())])
         visited: Dict[Tuple[int, int, int], int] = {
             (
                 int(round(start_xy[0] / 0.12)),
@@ -1203,9 +1425,9 @@ class SearchVerifyNBVPlanner:
                 int(round(_wrap_angle(start_h) / dtheta)) % 12,
             ): 0
         }
-        terminal_states: List[Tuple[np.ndarray, float, List[int]]] = []
+        terminal_states: List[Tuple[np.ndarray, float, List[int], List[Tuple[np.ndarray, float]]]] = []
         while q:
-            xy, h, acts = q.popleft()
+            xy, h, acts, pseq = q.popleft()
             depth = len(acts)
             if depth >= max_k:
                 continue
@@ -1238,9 +1460,10 @@ class SearchVerifyNBVPlanner:
                     continue
                 visited[key] = nd
                 nacts = acts + (act,)
-                terminal_states.append((nxy, nh, list(nacts)))
+                npseq = pseq + ((nxy.copy(), float(nh)),)
+                terminal_states.append((nxy, nh, list(nacts), list(npseq)))
                 if nd < max_k and len(terminal_states) < 120:
-                    q.append((nxy, nh, nacts))
+                    q.append((nxy, nh, nacts, npseq))
 
         if not terminal_states:
             return []
@@ -1251,12 +1474,52 @@ class SearchVerifyNBVPlanner:
             eval_states = terminal_states
 
         cands: List[Tuple[ViewpointCandidate, Optional[int]]] = []
-        for p_xy, yaw, acts in eval_states:
-            cost_term = float(len(acts)) * self.config.lambda_local_action
-            score, g_s, g_v, n_k, n_u, best_hid = self._score_viewpoint(
-                p_xy, yaw, cost_term, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
-                step=step, allowed_hyp_ids=local_hyp_ids,
-            )
+        use_act_cost = bool(self.config.use_discrete_action_cost)
+        use_traj_g = bool(self.config.use_trajectory_gain)
+        elig_hyps = self.verify_mgr.eligible_suspected(step) if (self.config.use_verify and len(local_hyp_ids) > 0) else []
+        for p_xy, yaw, acts, pseq in eval_states:
+            cost_w = self.config.lambda_cost_per_action if use_act_cost else self.config.lambda_local_action
+            cost_term = float(len(acts)) * cost_w
+            if use_traj_g and not self.config.is_spatialnav_style:
+                g_s, _, _ = evaluate_trajectory_gain(
+                    pseq,
+                    occupied,
+                    explored,
+                    q_best,
+                    val_2d,
+                    ppm,
+                    origin,
+                    self.config.sensor,
+                    alpha_0=self.config.alpha_0,
+                    alpha_1=self.config.alpha_1,
+                    use_semantics=self.config.use_semantics,
+                    decay_length_m=self.config.decay_length_m,
+                    n_rays=self.config.n_rays,
+                    ray_step_m=self.config.ray_step_m,
+                    ell_unknown_m=self.config.ell_unknown_m,
+                )
+                if elig_hyps:
+                    g_v, best_hid = evaluate_instance_gain(
+                        pseq,
+                        elig_hyps,
+                        self.config.sensor,
+                        occupied,
+                        ppm,
+                        origin,
+                        sigma_phi_rad=self.verify_mgr._sigma_phi_rad,
+                        sigma_pos_m=self.verify_mgr._sigma_pos_m,
+                        allowed_hyp_ids=local_hyp_ids,
+                        use_target_aware_vis=self.config.use_target_aware_visibility,
+                    )
+                else:
+                    g_v, best_hid = 0.0, None
+                score = g_s + self.config.lambda_v * g_v - cost_term
+                n_k, n_u = 0, 0
+            else:
+                score, g_s, g_v, n_k, n_u, best_hid = self._score_viewpoint(
+                    p_xy, yaw, cost_term, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
+                    step=step, allowed_hyp_ids=local_hyp_ids,
+                )
             pcell = safe_grid.xy_to_cell(p_xy)
             has_ver_clr = (
                 clearance_m.size > 0
@@ -1270,27 +1533,26 @@ class SearchVerifyNBVPlanner:
                 and g_v >= self.config.local_verify_min_gain
                 and has_ver_clr
             )
-            if not is_ver:
-                # Strict non-overlapping: do not let verify gain leak into local_reobs score
+            if not is_ver and not self.config.unified_counterfactual_verify:
+                # Strict non-overlapping in legacy/F2 mode: do not let verify gain leak into local_reobs score
                 score = g_s - cost_term
                 g_v = 0.0
                 best_hid = None
-            cands.append((
-                ViewpointCandidate(
-                    kind="local_verify" if is_ver else "local_reobs",
-                    pose_xy=p_xy.copy(),
-                    yaw=float(yaw),
-                    goal_xy=p_xy.copy(),
-                    cost_m=float(len(acts)),
-                    j_tar=g_v,
-                    j_unc=g_s,
-                    score=score,
-                    actions=acts,
-                    n_known_cells=n_k,
-                    n_unknown_hits=n_u,
-                ),
-                best_hid,
-            ))
+            vc = ViewpointCandidate(
+                kind="local_verify" if is_ver else "local_reobs",
+                pose_xy=p_xy.copy(),
+                yaw=float(yaw),
+                goal_xy=p_xy.copy(),
+                cost_m=float(len(acts)),
+                j_tar=g_v,
+                j_unc=g_s,
+                score=score,
+                actions=acts,
+                n_known_cells=n_k,
+                n_unknown_hits=n_u,
+            )
+            setattr(vc, "poses_seq", pseq)
+            cands.append((vc, best_hid))
         cands.sort(key=lambda item: item[0].score, reverse=True)
         return cands
 
@@ -1504,6 +1766,7 @@ class SearchVerifyNBVPlanner:
         remote_hyp_ids = {h_r.hyp_id for h_r in remote_hyps}
 
         frontier_cands: List[Tuple[ViewpointCandidate, Optional[int]]] = []
+        use_act_cost = bool(self.config.use_discrete_action_cost)
         for p_xy, yaw, f_xy, f_idx in raw_probes:
             if self._is_suppressed(f_xy, step):
                 continue
@@ -1511,13 +1774,25 @@ class SearchVerifyNBVPlanner:
             c_m = costs_map.get(pcell)
             if c_m is None:
                 continue
+            if use_act_cost:
+                c_act = estimate_action_cost(
+                    rxy, h, p_xy, safe_grid, astar_dist_m=c_m, target_yaw=yaw,
+                    forward_step_m=self.config.forward_step_m,
+                    turn_angle_deg=self.config.turn_angle_deg,
+                    turn_tol_deg=self.config.align_hysteresis_deg,
+                )
+                cost_term = self.config.lambda_cost_per_action * float(c_act)
+                stored_cost = float(c_act)
+            else:
+                cost_term = self.config.lambda_cost * c_m
+                stored_cost = float(c_m)
             score, g_s, g_v, n_k, n_u, _ = self._score_viewpoint(
-                p_xy, yaw, self.config.lambda_cost * c_m, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
+                p_xy, yaw, cost_term, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
                 step=step, allowed_hyp_ids=remote_hyp_ids if self.config.use_verify else set(),
             )
             self._comp_g_search.append(g_s)
             self._comp_g_verify.append(self.config.lambda_v * g_v)
-            self._comp_cost.append(self.config.lambda_cost * c_m)
+            self._comp_cost.append(cost_term)
             self._comp_score.append(score)
             frontier_cands.append((
                 ViewpointCandidate(
@@ -1525,7 +1800,7 @@ class SearchVerifyNBVPlanner:
                     pose_xy=p_xy,
                     yaw=yaw,
                     goal_xy=f_xy,
-                    cost_m=c_m,
+                    cost_m=stored_cost,
                     j_tar=g_v,
                     j_unc=g_s,
                     score=score,
@@ -1543,8 +1818,20 @@ class SearchVerifyNBVPlanner:
             c_m = costs_map.get(pcell)
             if c_m is None:
                 continue
+            if use_act_cost:
+                c_act = estimate_action_cost(
+                    rxy, h, p_xy, safe_grid, astar_dist_m=c_m, target_yaw=yaw,
+                    forward_step_m=self.config.forward_step_m,
+                    turn_angle_deg=self.config.turn_angle_deg,
+                    turn_tol_deg=self.config.align_hysteresis_deg,
+                )
+                cost_term = self.config.lambda_cost_per_action * float(c_act)
+                stored_cost = float(c_act)
+            else:
+                cost_term = self.config.lambda_cost * c_m
+                stored_cost = float(c_m)
             score, g_s, g_v, n_k, n_u, _ = self._score_viewpoint(
-                p_xy, yaw, self.config.lambda_cost * c_m, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
+                p_xy, yaw, cost_term, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
                 step=step, allowed_hyp_ids={hid},
             )
             if g_v <= 0.05:
@@ -1555,7 +1842,7 @@ class SearchVerifyNBVPlanner:
                     pose_xy=p_xy,
                     yaw=yaw,
                     goal_xy=g_xy,
-                    cost_m=c_m,
+                    cost_m=stored_cost,
                     j_tar=g_v,
                     j_unc=g_s,
                     score=score,
@@ -1564,6 +1851,46 @@ class SearchVerifyNBVPlanner:
                 ),
                 hid,
             ))
+
+        # E2: Trajectory-conditioned prefix + non-overlapping terminal gain re-scoring for top-K global candidates
+        if self.config.use_trajectory_gain and frontier_cands and not self.config.is_spatialnav_style:
+            frontier_cands.sort(key=lambda item: item[0].score, reverse=True)
+            k_rerank = min(6, len(frontier_cands))
+            elig_remote = remote_hyps if self.config.use_verify else []
+            for idx_k in range(k_rerank):
+                cand, hid = frontier_cands[idx_k]
+                nav_pt = cand.pose_xy if cand.kind == "remote_verify" else cand.goal_xy
+                prefix = predict_action_trajectory(
+                    rxy, h, nav_pt, safe_grid,
+                    forward_step_m=self.config.forward_step_m,
+                    turn_angle_deg=self.config.turn_angle_deg,
+                    turn_tol_deg=self.config.align_hysteresis_deg,
+                    max_actions=self.config.global_prefix_max_actions,
+                )
+                if prefix.feasible and prefix.poses:
+                    g_s_traj, _, _ = evaluate_trajectory_gain(
+                        prefix.poses, occupied, explored, q_best, val_2d, ppm, origin, self.config.sensor,
+                        alpha_0=self.config.alpha_0, alpha_1=self.config.alpha_1,
+                        use_semantics=self.config.use_semantics, decay_length_m=self.config.decay_length_m,
+                        n_rays=self.config.n_rays, ray_step_m=self.config.ray_step_m,
+                        ell_unknown_m=self.config.ell_unknown_m,
+                        terminal_pose=(cand.pose_xy, cand.yaw),
+                        subsample_stride=2,
+                    )
+                    cand.j_unc = g_s_traj
+                    if self.config.use_verify and elig_remote:
+                        allow_ids = {hid} if hid is not None else remote_hyp_ids
+                        g_v_traj, _ = evaluate_instance_gain(
+                            list(prefix.poses[::2]) + [(cand.pose_xy, cand.yaw)],
+                            elig_remote, self.config.sensor, occupied, ppm, origin,
+                            sigma_phi_rad=self.verify_mgr._sigma_phi_rad,
+                            sigma_pos_m=self.verify_mgr._sigma_pos_m,
+                            allowed_hyp_ids=allow_ids,
+                            use_target_aware_vis=self.config.use_target_aware_visibility,
+                        )
+                        cand.j_tar = g_v_traj
+                    c_term = (self.config.lambda_cost_per_action * cand.cost_m) if use_act_cost else (self.config.lambda_cost * cand.cost_m)
+                    cand.score = float(cand.j_unc + self.config.lambda_v * cand.j_tar - c_term)
 
         global_cands: List[Tuple[ViewpointCandidate, Optional[int]]] = list(frontier_cands)
 
@@ -1663,11 +1990,101 @@ class SearchVerifyNBVPlanner:
 
         best_local: Optional[ViewpointCandidate] = None
         best_local_hid: Optional[int] = None
+        cf_diag_meta: Dict[str, Any] = {}
         if can_try_local:
             local_cands = self._sample_discrete_local_candidates(
                 rxy, h, safe_grid, occupied, explored, q_best, val_2d, sn_rem, clearance_m, step, local_hyp_ids
             )
-            if local_cands:
+            if local_cands and self.config.use_counterfactual_decision:
+                # E3 / F3: Progress-aligned counterfactual comparison (pi_alt vs pi_0 to s_rejoin)
+                ref_goal_xy = (
+                    self._active_goal.anchor_xy
+                    if (self._active_goal is not None and self._active_goal.kind == "frontier")
+                    else best_global.goal_xy
+                )
+                rem_budget = max(1, int(self.config.episode_budget_steps) - int(step))
+                rj_sel = select_rejoin_state(
+                    rxy, ref_goal_xy, safe_grid, rejoin_arc_length_m=self.config.rejoin_arc_length_m
+                )
+                if rj_sel is not None:
+                    rejoin_xy, rejoin_yaw, ref_astar_path = rj_sel
+                    pi_0 = predict_action_trajectory(
+                        rxy, h, rejoin_xy, safe_grid,
+                        target_yaw=rejoin_yaw,
+                        forward_step_m=self.config.forward_step_m,
+                        turn_angle_deg=self.config.turn_angle_deg,
+                        turn_tol_deg=self.config.align_hysteresis_deg,
+                        max_actions=min(30, rem_budget),
+                        astar_path_xy=ref_astar_path,
+                    )
+                    if pi_0.feasible:
+                        # Subsample diagnostic A* reference path for visualization
+                        p_sub = ref_astar_path[:: max(1, len(ref_astar_path) // 20)]
+                        cf_diag_meta["diag_astar_path_xy"] = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in p_sub[:24]]
+                        cf_diag_meta["rejoin_xy"] = [round(float(rejoin_xy[0]), 3), round(float(rejoin_xy[1]), 3)]
+
+                        use_joint_verify = bool(self.config.unified_counterfactual_verify and self.config.use_verify)
+                        elig_hyps_cf = self.verify_mgr.eligible_suspected(step) if use_joint_verify else None
+
+                        best_cf_res = None
+                        best_cf_pair = None
+                        for cand_l, hid_l in local_cands[:8]:
+                            if not cand_l.actions:
+                                continue
+                            # In F2 (non-unified), keep local_verify separate; in F3, compete jointly!
+                            if not use_joint_verify and cand_l.kind == "local_verify":
+                                continue
+                            pseq_l = getattr(cand_l, "poses_seq", [])
+                            if not pseq_l:
+                                continue
+                            pi_alt = construct_rejoin_trajectory(
+                                pseq_l, cand_l.actions, rejoin_xy, rejoin_yaw, safe_grid,
+                                remaining_budget=rem_budget,
+                                forward_step_m=self.config.forward_step_m,
+                                turn_angle_deg=self.config.turn_angle_deg,
+                                turn_tol_deg=self.config.align_hysteresis_deg,
+                            )
+                            if not pi_alt.feasible:
+                                continue
+                            cf_res = evaluate_counterfactual_gain(
+                                pi_0, pi_alt, occupied, explored, q_best, val_2d, ppm, origin, self.config.sensor,
+                                lambda_cost_per_action=self.config.lambda_cost_per_action,
+                                lambda_v=self.config.lambda_v if use_joint_verify else 0.0,
+                                alpha_0=self.config.alpha_0, alpha_1=self.config.alpha_1,
+                                use_semantics=self.config.use_semantics,
+                                decay_length_m=self.config.decay_length_m,
+                                n_rays=self.config.n_rays, ray_step_m=self.config.ray_step_m,
+                                ell_unknown_m=self.config.ell_unknown_m,
+                                hypotheses=elig_hyps_cf,
+                                allowed_hyp_ids=local_hyp_ids if use_joint_verify else None,
+                                sigma_phi_rad=self.verify_mgr._sigma_phi_rad,
+                                sigma_pos_m=self.verify_mgr._sigma_pos_m,
+                                use_target_aware_vis=self.config.use_target_aware_visibility,
+                            )
+                            if cf_res.feasible and (best_cf_res is None or cf_res.delta_j > best_cf_res.delta_j):
+                                best_cf_res = cf_res
+                                best_cf_pair = (cand_l, hid_l)
+
+                        if best_cf_res is not None and best_cf_pair is not None:
+                            cf_diag_meta["cf_delta_j"] = round(best_cf_res.delta_j, 4)
+                            cf_diag_meta["cf_delta_gs"] = round(best_cf_res.delta_gs, 4)
+                            cf_diag_meta["cf_delta_gv"] = round(best_cf_res.delta_gv, 4)
+                            cf_diag_meta["cf_delta_cost"] = int(best_cf_res.delta_cost)
+                            cf_diag_meta["cf_gs_ref"] = round(best_cf_res.gs_ref, 4)
+                            cf_diag_meta["cf_accepted"] = bool(best_cf_res.delta_j > self.config.counterfactual_tol)
+                            if best_cf_res.delta_j > self.config.counterfactual_tol:
+                                best_local, best_local_hid = best_cf_pair
+                                if best_cf_res.alt_traj is not None and best_cf_res.alt_traj.poses:
+                                    cf_diag_meta["local_cf_path_xy"] = [
+                                        [round(float(p[0][0]), 3), round(float(p[0][1]), 3)]
+                                        for p in best_cf_res.alt_traj.poses[:20]
+                                    ]
+                # F2 (non-unified): allow local_verify candidate if present and counterfactual spatial didn't trigger
+                if best_local is None and self.config.use_verify and not self.config.unified_counterfactual_verify:
+                    top_loc, top_hid = local_cands[0]
+                    if top_loc.kind == "local_verify" and len(top_loc.actions) > 0:
+                        best_local, best_local_hid = top_loc, top_hid
+            elif local_cands:
                 top_loc, top_hid = local_cands[0]
                 if top_loc.kind == "local_verify" and len(top_loc.actions) > 0:
                     best_local, best_local_hid = top_loc, top_hid
@@ -1718,6 +2135,8 @@ class SearchVerifyNBVPlanner:
                 info["g_search"] = round(best_local.j_unc, 4)
                 info["g_verify"] = round(best_local.j_tar, 4)
                 info["plan_len"] = len(best_local.actions)
+                if cf_diag_meta:
+                    info.update(cf_diag_meta)
                 self.rank_diff_steps += 1
                 self.effective_goal_change_steps += 1
                 self.effective_change_on_rank_diff += 1
@@ -1886,6 +2305,8 @@ class SearchVerifyNBVPlanner:
             "n_suspected": len(self.verify_mgr.suspected()),
             "reset_pointnav": reset_pn,
         }
+        if cf_diag_meta:
+            info.update(cf_diag_meta)
         self.last_decision = info
 
         if self.config.global_nav_backend == "astar_lookahead":

@@ -137,10 +137,14 @@ class BaseObjectNavPolicy(BasePolicy):
 
         from vlfm.nbv.multitarget import MultiTargetSearchWrapper
         self._multitarget = MultiTargetSearchWrapper.from_env()
+        # Passive read-only shadow registration stream (raw accepted clouds, never affects online policy)
+        self._shadow_multitarget = MultiTargetSearchWrapper.from_env()
 
     def _reset(self) -> None:
         if getattr(self, "_multitarget", None) is not None:
             self._multitarget.reset()
+        if getattr(self, "_shadow_multitarget", None) is not None:
+            self._shadow_multitarget.reset()
         self._target_object = ""
         self._pointnav_policy.reset()
         if getattr(self, "_nav_backend_obj", None) is not None:
@@ -332,9 +336,10 @@ class BaseObjectNavPolicy(BasePolicy):
         )
         detections.filter_by_class(target_classes)
         det_conf_threshold = self._coco_threshold if has_coco else self._non_coco_threshold
-        # Pluggable weak/borderline clue capture (used ONLY when Search-Verify M-D2 is enabled)
+        # Pluggable weak/borderline clue capture (used when Search-Verify D2/F1/F2/F3 tracks instance memory)
         nbv_ref = getattr(self, "_nbv_planner", None)
-        if nbv_ref is not None and getattr(getattr(nbv_ref, "config", None), "use_verify", False):
+        nbv_ref_cfg = getattr(nbv_ref, "config", None) if nbv_ref is not None else None
+        if nbv_ref_cfg is not None and getattr(nbv_ref_cfg, "track_instance_memory", getattr(nbv_ref_cfg, "use_verify", False)):
             low_c = (
                 float(nbv_ref.config.weak_coco_low_conf)
                 if has_coco
@@ -777,7 +782,13 @@ class BaseObjectNavPolicy(BasePolicy):
             if cloud is not None and getattr(self, "_multitarget", None) is not None:
                 nbv = getattr(self, "_nbv_planner", None)
                 nbv_cfg = getattr(nbv, "config", None) if nbv is not None else None
-                if nbv is not None and getattr(nbv_cfg, "use_verify", False):
+                if getattr(self, "_shadow_multitarget", None) is not None:
+                    self._shadow_multitarget.register_accepted_cloud(
+                        cloud,
+                        step=int(self._num_steps),
+                        conf=float(detections.logits[idx]),
+                    )
+                if nbv_cfg is not None and getattr(nbv_cfg, "track_instance_memory", getattr(nbv_cfg, "use_verify", False)):
                     sv_accepted_clouds.append((cloud, float(detections.logits[idx])))
                 else:
                     self._multitarget.register_accepted_cloud(
@@ -808,11 +819,12 @@ class BaseObjectNavPolicy(BasePolicy):
                 self, detections, search_v2_clouds, bamos_masks,
                 uncertain=len(bamos_masks) != detections.num_detections)
 
-        # M-D2 two-tier clue ingestion + negative-view lifecycle update
+        # Two-tier clue ingestion + negative-view lifecycle update (D2, D2-VisFix, F1, F2, F3)
         nbv_sv = getattr(self, "_nbv_planner", None)
+        nbv_sv_cfg = getattr(nbv_sv, "config", None) if nbv_sv is not None else None
         if (
-            nbv_sv is not None
-            and getattr(getattr(nbv_sv, "config", None), "use_verify", False)
+            nbv_sv_cfg is not None
+            and getattr(nbv_sv_cfg, "track_instance_memory", getattr(nbv_sv_cfg, "use_verify", False))
             and getattr(self, "_compute_frontiers", False)
         ):
             weak_3d: List[Tuple[np.ndarray, float, str]] = []
