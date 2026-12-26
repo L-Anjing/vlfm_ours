@@ -213,6 +213,18 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
                 exploration_mode="marginal_search",
                 spatial_gain_mode="expected_area",
             ),
+            "expected_area_nosem": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+                alpha_0=0.50,
+                alpha_1=0.0,
+            ),
+            "expected_area_uniform": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+                alpha_0=1.00,
+                alpha_1=0.0,
+            ),
             "e1": dict(
                 exploration_mode="marginal_search",
                 spatial_gain_mode="expected_area",
@@ -269,34 +281,32 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
     @classmethod
     def from_env(cls) -> "SearchVerifyConfig":
         global_nav = os.environ.get("VLFM_NBV_GLOBAL_NAV", "pointnav").strip().lower()
-        variant = os.environ.get("VLFM_SV_VARIANT", "").strip().lower()
-        if variant:
-            extra: Dict[str, Any] = {}
-            if os.environ.get("VLFM_SV_DISABLE_LOCAL_REOBS", "0").strip().lower() in ("1", "true", "yes", "on"):
-                extra["local_min_step"] = 999999
-            if os.environ.get("VLFM_SV_ELL_UNKNOWN"):
-                extra["ell_unknown_m"] = float(os.environ["VLFM_SV_ELL_UNKNOWN"])
-            if os.environ.get("VLFM_SV_LAMBDA_ACT"):
-                extra["lambda_cost_per_action"] = float(os.environ["VLFM_SV_LAMBDA_ACT"])
-            if os.environ.get("VLFM_SV_F1_DISABLE_CF", "0").strip().lower() in ("1", "true", "yes", "on"):
-                extra["use_counterfactual_decision"] = False
-            return cls.from_variant(variant, global_nav=global_nav, **extra)
-
-        mode = os.environ.get("VLFM_EXPLORATION_MODE", "search_verify_full").strip().lower()
-        kwargs: Dict[str, Any] = dict(exploration_mode=mode, global_nav_backend=global_nav)
+        env_overrides: Dict[str, Any] = {}
         for env_k, field_k in [
             ("VLFM_SV_ALPHA_0", "alpha_0"),
             ("VLFM_SV_ALPHA_1", "alpha_1"),
             ("VLFM_SV_LAMBDA_V", "lambda_v"),
             ("VLFM_SV_LAMBDA_COST", "lambda_cost"),
             ("VLFM_SV_DELTA_SWITCH", "delta_switch"),
+            ("VLFM_SV_ELL_UNKNOWN", "ell_unknown_m"),
+            ("VLFM_SV_LAMBDA_ACT", "lambda_cost_per_action"),
         ]:
             if os.environ.get(env_k):
-                kwargs[field_k] = float(os.environ[env_k])
-        if "delta_switch" in kwargs:
-            kwargs["lifecycle"] = GoalLifecycleConfig(delta_switch=float(kwargs["delta_switch"]))
+                env_overrides[field_k] = float(os.environ[env_k])
+        if "delta_switch" in env_overrides:
+            env_overrides["lifecycle"] = GoalLifecycleConfig(delta_switch=float(env_overrides["delta_switch"]))
         if os.environ.get("VLFM_SV_DISABLE_LOCAL_REOBS", "0").strip().lower() in ("1", "true", "yes", "on"):
-            kwargs["local_min_step"] = 999999
+            env_overrides["local_min_step"] = 999999
+        if os.environ.get("VLFM_SV_F1_DISABLE_CF", "0").strip().lower() in ("1", "true", "yes", "on"):
+            env_overrides["use_counterfactual_decision"] = False
+
+        variant = os.environ.get("VLFM_SV_VARIANT", "").strip().lower()
+        if variant:
+            return cls.from_variant(variant, global_nav=global_nav, **env_overrides)
+
+        mode = os.environ.get("VLFM_EXPLORATION_MODE", "search_verify_full").strip().lower()
+        kwargs: Dict[str, Any] = dict(exploration_mode=mode, global_nav_backend=global_nav)
+        kwargs.update(env_overrides)
         return cls(**kwargs)
 
     @property

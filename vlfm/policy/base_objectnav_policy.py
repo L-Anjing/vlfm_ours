@@ -192,6 +192,8 @@ class BaseObjectNavPolicy(BasePolicy):
         robot_xy = self._observations_cache["robot_xy"]
         if getattr(self, "_multitarget", None) is not None:
             self._multitarget.update_odometry(robot_xy)
+        if getattr(self, "_shadow_multitarget", None) is not None:
+            self._shadow_multitarget.update_odometry(robot_xy)
         goal = self._get_target_object_location(robot_xy)
 
         if not self._done_initializing:  # Initialize
@@ -315,7 +317,7 @@ class BaseObjectNavPolicy(BasePolicy):
         if self._compute_frontiers:
             policy_info["obstacle_map"] = cv2.cvtColor(self._obstacle_map.visualize(), cv2.COLOR_BGR2RGB)
 
-        if self._bamos is not None:
+        if getattr(self, "_bamos", None) is not None:
             policy_info.update(self._bamos.images())
         if "DEBUG_INFO" in os.environ:
             policy_info["render_below_images"].append("debug")
@@ -705,7 +707,7 @@ class BaseObjectNavPolicy(BasePolicy):
             if getattr(self, "_object_bayes", None) is not None:
                 self._observe_object_bayes(rgb, depth, tf_camera_to_episodic, min_depth,
                                            max_depth, fx, fy, [], detector_ok=False)
-            if self._bamos is not None:
+            if getattr(self, "_bamos", None) is not None:
                 self._observe_bamos(rgb, depth, tf_camera_to_episodic, min_depth, max_depth, fx, fy,
                                     None, [], detector_ok=False)
             raise

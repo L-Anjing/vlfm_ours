@@ -389,8 +389,6 @@ class ITMPolicyV2(BaseITMPolicy):
         self, observations: "TensorDict", frontiers: np.ndarray
     ) -> Tuple[np.ndarray, List[float]]:
         sorted_frontiers, sorted_values = self._value_map.sort_waypoints(frontiers, 0.5)
-        if self._bamos is not None and self._bamos.config.information_gain_enabled:
-            return self._bamos.rank(self, sorted_frontiers, sorted_values)
         return sorted_frontiers, sorted_values
 
 
