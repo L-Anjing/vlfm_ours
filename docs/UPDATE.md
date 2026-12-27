@@ -136,3 +136,10 @@
 - **2026-12-27 | `imaging_obs_frontier`（`observability_frontiers/imaging_obs_frontier`）**
   改动：联合 imaging 观测几何质量与 observability frontiers（Marginal Observability NBV），检验边际可观测性 NBV 的影响。
   结果：MT-17 AUC 0.4277 / R@250 0.4961 / R@500 0.7381，TP 54/88，Precision 0.6667，碰撞/100fwd 4.53，obs(transit+alignment) 动作占比 47.8%；All-24 AUC 0.4191。
+
+- **2026-12-27 | `semantic_offline_eval`**
+  在冻结 Uniform 轨迹上离线比较 BLIP-2 零样本查询、分支语义池化与未知空间外推，按 episode 配对估计决策效用。
+
+- **2026-12-28 | `semantic_offline_eval`（已有汇总增量）**
+  复用冻结决策快照，对照已知区域增益匹配与未知空间外推，按原目标单步检验滞回，并统计三类决策切片和漏检空间重叠。
+  MT-17 共 2,061 个决策。Abstract Context 下区域外推相对增益匹配对照的效用差，静态为 +0.00344，单步滞回为 −0.00059。全局平均绝对增益匹配系数为 2.47117。

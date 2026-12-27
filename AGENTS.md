@@ -8,7 +8,7 @@ Only the following top-level directories are allowed at repository root:
 - `data/` — Dataset symlinks (HM3D, etc.) — never modify or delete
 - `docker/` — Container definitions
 - `docs/` — Design notes, historical baseline summary, changelog (`UPDATE.md`)
-- `results/` — Experiment outputs (`active/`, `fixtures/`, `README.md` ONLY — no flat experiment folders, no bloating `archive/`)
+- `results/` — Experiment outputs (`active/`, `fixtures/`, `README.md` ONLY — no flat experiment folders, no bloating `archive/`). All active experiment records MUST follow the **3-level hierarchy**: `results/active/<experiment_name>_<YYYY-MM-DD>/<method_name>/` (see Section 3 & Section 6).
 - `runtime/` — Ephemeral runtime artifacts (`logs/`, `cache/`, `lockfiles/` ONLY)
 - `scripts/` — Operational scripts (`servers/`, `eval/`, `audit/` ONLY)
 - `tests/` — Single unified test directory (unit, regression, and layout guard tests)
@@ -20,11 +20,18 @@ Only the following top-level directories are allowed at repository root:
 ## 2. Allowed Root Files
 Only `AGENTS.md`, `CLAUDE.md` (symlink -> `AGENTS.md`), `README.md`, `LICENSE`, `pyproject.toml`, `setup.py`, `.gitignore`, `.pre-commit-config.yaml` are allowed at root. All other `.md` docs live in `docs/`.
 
-## 3. Lean Output Contract
-Every paired experiment under `results/active/<exp_name>/` MUST write ONLY canonical lean files:
-- `manifest.json`, `summary.json`, `episodes.csv`, `recall_curves.csv`, and typical replay `videos/*.mp4`.
-- Raw per-step dumps / verbose debug logs are OFF by default (`--save-debug` defaults to `False`).
-- Runtime logs MUST write to `runtime/logs/<exp_name>.log` (no loose `.log`, `.zip`, or `.bak` files anywhere).
+## 3. Three-Level Experiment Directory & Lean Output Contract (Mandatory)
+All experiment records under `results/active/` MUST strictly follow a **3-level directory hierarchy**:
+```
+results/active/<experiment_name>_<YYYY-MM-DD>/<method_name>/
+```
+- **Level 1 (`results/active/`)**: Active experiment root. Do **NOT** place individual method run directories (containing `episodes/`, `episodes_summary.jsonl`, `hydra/`, etc.) directly at Level 2.
+- **Level 2 (`<experiment_name>_<YYYY-MM-DD>`)**: Experiment suite / ablation group name suffixed with its run date (`YYYY-MM-DD`), e.g. `baselines_and_semantic_ablation_2026-12-26/`, `semantic_weighting_ablation_2026-12-27/`. Cross-experiment aggregate summaries (e.g. `master_benchmark/`) may live at Level 2 as summary-only folders.
+- **Level 3 (`<method_name>`)**: Concise, self-explanatory, descriptive method keywords (e.g. `expected_area_reobs_uniform`, `global_centered_relevance_uniform_reobs`, `imaging_obs_frontier`). **NEVER** use cryptic codes (`A/B/C/D`, `exp1/exp2`, `d0/e0/f1`).
+- Every experiment group / method directory MUST write ONLY canonical lean files:
+  - `manifest.json`, `summary.json`, `episodes.csv`, `recall_curves.csv`, and typical replay `videos/*.mp4`.
+  - Raw per-step dumps / verbose debug logs are OFF by default (`--save-debug` defaults to `False`).
+  - Runtime logs MUST write to `runtime/logs/<experiment_name>_<YYYY-MM-DD>.log` or `runtime/logs/<method_name>.log` (no loose `.log`, `.zip`, or `.bak` files anywhere).
 
 ## 4. Incremental Post-Evaluation & Visualization Standard (Mandatory)
 Every closed-loop experiment method (baselines, ablations, new algorithms, parameter comparisons, held-out evaluations) MUST automatically run the shared algorithm-independent post-evaluation pipeline (`scripts/eval/post_eval_method.py`, integrated by default in `scripts/eval/run_nbv_eval.py`) immediately when each individual method finishes:
@@ -39,14 +46,12 @@ Every closed-loop experiment method (baselines, ablations, new algorithms, param
 ## 5. Automated Enforcement
 `tests/test_repo_layout.py` and `tests/test_incremental_post_eval.py` enforce these rules automatically on every test run.
 
-## 6. 自动维护语义化实验日志 (Mandatory)
+## 6. Semantic Experiment Logging (Mandatory)
 
-[实验与逻辑迭代记录规则]
-
-触发条件：凡涉及代码逻辑修改、方法迭代、参数调整或消融实验测试，必须在 UPDATE.md 中追加记录。
-
-命名与目录同步（严禁无意义代号）：描述实验或消融实验时，严禁使用 A/B/C/D、exp1/exp2 等代号。必须使用简短的语义化关键词（如 no_threshold、ema_smooth、focal_loss），且日志中的实验名称须与结果输出的文件/文件夹架构保持严格一致，确保隔天也能一眼看懂。
-
-记录格式（严格控字）：每次变动仅用 2-3 行简要说明（包含：日期、语义化实验名、核心改动与目的）。
-
-结果回填与客观原则：结果出来后在对应记录下补充 1-2 行说明。仅陈述客观现象与数据指标变化，严禁主观下定论（如“该方法不行”、“效果很差”），只做基于当前数据的中性评价。
+- **Target File:** Always append entries to `docs/UPDATE.md` (do NOT create a root-level `UPDATE.md`).
+- **Trigger:** Any code logic modification, method iteration, parameter adjustment, or ablation test MUST be logged immediately before or after execution.
+- **Semantic Naming & Directory Sync:** Never use meaningless codes such as `A/B/C/D` or `exp1/exp2` to label experiments or ablations. Use concise, descriptive keywords (e.g., `no_threshold`, `ema_smooth`, `focal_loss`) that match the exact 3-level path `results/active/<experiment_name>_<YYYY-MM-DD>/<method_name>/` and runtime log `runtime/logs/<experiment_name>.log`.
+- **Concise Format (2–3 Lines per Change):** Keep each entry brief and scannable, including only:
+  - Date & semantic `<experiment_name>_<YYYY-MM-DD>/<method_name>` (aligned with `results/active/<experiment_name>_<YYYY-MM-DD>/<method_name>/`)
+  - Core logic change and intended purpose
+- **Objective Result Backfill (1–2 Lines):** Once evaluation completes, append the result directly under the matching entry. Report **only objective observations and metric deltas** (e.g., recall/F1/latency changes vs. baseline). **Do NOT make subjective conclusions** (e.g., avoid phrases like "this method fails," "performs poorly," or "is ineffective"); keep evaluations strictly neutral and data-bound.

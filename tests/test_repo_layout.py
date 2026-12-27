@@ -68,6 +68,26 @@ class TestRepoLayout(unittest.TestCase):
             bad = [p.name for p in res_dir.iterdir() if p.name not in ALLOWED_RESULTS_ENTRIES]
             self.assertEqual(bad, [], f"Unexpected entries in results/ (allowed: active, fixtures, README.md): {bad}")
 
+    def test_results_active_uses_three_level_hierarchy(self) -> None:
+        """Individual method runs must live at results/active/<exp_group_date>/<method_name>/."""
+        active_dir = REPO_ROOT / "results" / "active"
+        if not active_dir.exists():
+            return
+        # Temporary allowlist only for directories actively read by an in-flight process
+        in_flight_allow = {"expected_area_reobs_uniform"}
+        flat_runs = []
+        for entry in active_dir.iterdir():
+            if not entry.is_dir() or entry.name in in_flight_allow:
+                continue
+            if (entry / "episodes").is_dir() or (entry / "episodes_summary.jsonl").is_file():
+                flat_runs.append(entry.name)
+        self.assertEqual(
+            flat_runs,
+            [],
+            f"Flat level-2 method run directories found under results/active/ "
+            f"(must be results/active/<experiment_name>_<YYYY-MM-DD>/<method_name>/): {flat_runs}",
+        )
+
     def test_vlfm_has_no_deprecated_packages(self) -> None:
         vlfm_dir = REPO_ROOT / "vlfm"
         present = [p.name for p in vlfm_dir.iterdir() if p.is_dir() and p.name in FORBIDDEN_VLFM_PACKAGES]
