@@ -38,3 +38,15 @@ Every closed-loop experiment method (baselines, ablations, new algorithms, param
 
 ## 5. Automated Enforcement
 `tests/test_repo_layout.py` and `tests/test_incremental_post_eval.py` enforce these rules automatically on every test run.
+
+## 6. 自动维护语义化实验日志 (Mandatory)
+
+[实验与逻辑迭代记录规则]
+
+触发条件：凡涉及代码逻辑修改、方法迭代、参数调整或消融实验测试，必须在 UPDATE.md 中追加记录。
+
+命名与目录同步（严禁无意义代号）：描述实验或消融实验时，严禁使用 A/B/C/D、exp1/exp2 等代号。必须使用简短的语义化关键词（如 no_threshold、ema_smooth、focal_loss），且日志中的实验名称须与结果输出的文件/文件夹架构保持严格一致，确保隔天也能一眼看懂。
+
+记录格式（严格控字）：每次变动仅用 2-3 行简要说明（包含：日期、语义化实验名、核心改动与目的）。
+
+结果回填与客观原则：结果出来后在对应记录下补充 1-2 行说明。仅陈述客观现象与数据指标变化，严禁主观下定论（如“该方法不行”、“效果很差”），只做基于当前数据的中性评价。

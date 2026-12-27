@@ -68,8 +68,6 @@ instance/
 # Scrapy stuff:
 .scrapy
 
-# Sphinx documentation
-docs/
 
 # PyBuilder
 target/
@@ -211,8 +209,6 @@ __pycache__/
 *.pt
 
 scripts/
-tests/
-test/runtime/
 results/
 tb/
 *.bak
