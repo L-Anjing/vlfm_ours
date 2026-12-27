@@ -22,6 +22,7 @@ Modes:
                                      continuous parallax discounting + local/remote verify routing.
 """
 from collections import deque
+from .semantic_gain import METHODS, calibration, weights, physical_order, physical_gain, uniform_score, relative_gate
 from dataclasses import asdict, dataclass, field
 import math
 import os
@@ -166,6 +167,7 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
 
     # Phase 1 & Phase 2 research ablation switches (all default to exact Phase 0 frozen behavior)
     variant_name: str = ""
+    semantic_mode: str = ""
     use_target_aware_visibility: bool = False        # D2-VisFix, F1-F3
     spatial_gain_mode: str = "legacy_boundary_10x"   # "legacy_boundary_10x" | "expected_area" (E0-E3, F1-F3)
     ell_unknown_m: float = 1.2                       # E0 expected unknown visibility penetration depth (m)
@@ -272,6 +274,9 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
                 unified_counterfactual_verify=True,
             ),
         }
+        if v in METHODS:
+            presets[v] = dict(exploration_mode="marginal_search", spatial_gain_mode="expected_area",
+                              semantic_mode=METHODS[v][1])
         if v not in presets:
             raise ValueError(f"Unknown VLFM_SV_VARIANT '{variant}'. Valid: {sorted(presets.keys())}")
         kw: Dict[str, Any] = dict(presets[v], global_nav_backend=global_nav, variant_name=v)
@@ -1174,6 +1179,8 @@ class SearchVerifyNBVPlanner:
         if occ.shape != self._sn_score.shape:
             self._sn_score = np.ones(occ.shape, dtype=np.float32)
 
+        if self.config.semantic_mode:
+            before = self.spatial_map.b_sp.sum(dtype=float)
         c_view = self.spatial_map.update(
             robot_xy=robot_xy,
             heading=heading,
@@ -1183,6 +1190,8 @@ class SearchVerifyNBVPlanner:
             origin=origin,
         )
 
+        if self.config.semantic_mode:
+            self.observation_gain = float(self.spatial_map.b_sp.sum(dtype=float) - before) / self.spatial_map.ppm**2
         if self.config.is_spatialnav_style:
             self._update_sn_score(robot_xy, heading, occ, exp, origin, sensor_params)
 
@@ -1371,8 +1380,12 @@ class SearchVerifyNBVPlanner:
         sn_rem: Optional[np.ndarray],
         step: Optional[int] = None,
         allowed_hyp_ids: Optional[Set[int]] = None,
+        local: bool = False,
     ) -> Tuple[float, float, float, int, int, Optional[int]]:
         if self.config.spatial_gain_mode == "expected_area" and not self.config.is_spatialnav_style:
+            mode = self.config.semantic_mode
+            uniform = bool(mode and (local != (mode == "local_legacy")))
+            diag = {} if mode else None
             g_search, _gk, _gu, n_k, n_u = evaluate_spatial_gain(
                 pose_xy,
                 yaw,
@@ -1383,14 +1396,21 @@ class SearchVerifyNBVPlanner:
                 ppm,
                 origin,
                 self.config.sensor,
-                alpha_0=self.config.alpha_0,
+                alpha_0=1. if uniform else self.config.alpha_0,
                 alpha_1=self.config.alpha_1,
-                use_semantics=self.config.use_semantics,
+                use_semantics=self.config.use_semantics and not uniform and mode != "obs_only_attenuation",
+                diagnostics=diag,
+                weights_2d=self._weights if mode and not local else None,
+                support_2d=self._support if mode else None,
+                neutral_legacy=mode == "neutral_legacy",
                 decay_length_m=self.config.decay_length_m,
                 n_rays=self.config.n_rays,
                 ray_step_m=self.config.ray_step_m,
                 ell_unknown_m=self.config.ell_unknown_m,
             )
+            if mode:
+                diag["score"] = diag["uniform"] - cost_term
+                self._gains[local].append(diag)
         else:
             g_search, n_k, n_u = evaluate_search_marginal_raycast(
                 pose_xy, yaw, occupied, explored, q_best, val_2d, ppm, origin, self.config, sn_remain=sn_rem
@@ -1528,7 +1548,7 @@ class SearchVerifyNBVPlanner:
             else:
                 score, g_s, g_v, n_k, n_u, best_hid = self._score_viewpoint(
                     p_xy, yaw, cost_term, occupied, explored, q_best, val_2d, ppm, origin, sn_rem,
-                    step=step, allowed_hyp_ids=local_hyp_ids,
+                    step=step, allowed_hyp_ids=local_hyp_ids, local=True,
                 )
             pcell = safe_grid.xy_to_cell(p_xy)
             has_ver_clr = (
@@ -1561,6 +1581,8 @@ class SearchVerifyNBVPlanner:
                 n_known_cells=n_k,
                 n_unknown_hits=n_u,
             )
+            if self.config.semantic_mode:
+                self._physical_fields(vc, self._gains[True][-1])
             setattr(vc, "poses_seq", pseq)
             cands.append((vc, best_hid))
         cands.sort(key=lambda item: item[0].score, reverse=True)
@@ -1648,6 +1670,17 @@ class SearchVerifyNBVPlanner:
         }
         return int(next_act), info
 
+    @staticmethod
+    def _physical_fields(cand, diag):
+        cand.physical_gain = diag["uniform"]
+        cand.physical_score = diag["score"]
+
+    def _semantic_summary(self):
+        return {scope: dict(n=len(rows), **{
+            key: sum(d[key] for d in rows)
+            for key in ("uniform","weighted","unknown","inherited","unsupported","cells")})
+                for scope, rows in zip(("global","local"), self._gains)}
+
     def select_and_act(
         self,
         policy: Any,
@@ -1672,11 +1705,20 @@ class SearchVerifyNBVPlanner:
         self._apply_temp_blocked_to_safe_grid(safe_grid, step)
         ppm, origin = safe_grid.ppm, safe_grid.origin
         q_best = self.spatial_map.b_sp
-        val_2d = self._extract_value_2d(value_map)
+        mode = self.config.semantic_mode
+        val_2d = None if mode == "obs_only_attenuation" else self._extract_value_2d(value_map)
+        if mode:
+            self._gains = ([], [])
+            self._support = value_map._map
+            self._weights = None
+            if mode not in ("legacy", "local_legacy"):
+                params = calibration()
+                ref = params["categories"][policy._target_object] if mode in ("centered_relevance","target_attenuation") else None
+                self._weights = weights(mode, self._support, val_2d, ref, params["beta_obs"])
         sn_rem = self.sn_remain if self.config.is_spatialnav_style else None
         clearance_m = compute_clearance_map_m(occupied, ppm) if self.config.use_verify else np.empty((0, 0), dtype=np.float32)
 
-        vlfm_top1, vlfm_persisted = self._shadow_vlfm_frontier(frs, value_map)
+        vlfm_top1, vlfm_persisted = self._shadow_vlfm_frontier(frs, None if mode == "obs_only_attenuation" else value_map)
 
         # 0) Bounded local escape scan (when all frontiers are suppressed/unreachable)
         if self._escape_scan_remaining > 0:
@@ -1943,6 +1985,11 @@ class SearchVerifyNBVPlanner:
                         None,
                     ))
 
+        if mode:
+            assert len(self._gains[False]) == len(global_cands)
+            for (cand, _), diag in zip(global_cands, self._gains[False]):
+                self._physical_fields(cand, diag)
+            physical_pool = physical_order(global_cands)
         global_cands.sort(key=lambda item: item[0].score, reverse=True)
 
         # Subsystem A: Stall-safe emergency fallback — NEVER pick a suppressed frontier!
@@ -1987,6 +2034,10 @@ class SearchVerifyNBVPlanner:
                 return "local_reobs", int(TURN_LEFT), None, info
 
         best_global, best_global_hid = global_cands[0]
+        matching_pool = (physical_pool or global_cands) if mode else global_cands
+        shadow_best = matching_pool[0][0]
+        shadow_goal = shadow_best.goal_xy
+        shadow_local = False
 
         # 4) Bounded <= 6-step Local Verification (M-D2, <=3.0m) OR Local Re-observation
         has_local_sus = self.config.use_verify and len(local_hyp_ids) > 0
@@ -2102,10 +2153,21 @@ class SearchVerifyNBVPlanner:
                     min_g = self.config.local_sn_min_gain if self.config.is_spatialnav_style else self.config.local_search_min_gain
                     if (
                         top_loc.j_unc >= min_g
-                        and top_loc.score >= self.config.local_rel_score_ratio * max(0.0, best_global.score)
+                        and (relative_gate(top_loc.score, matching_pool, self.config.local_rel_score_ratio)
+                             if mode else top_loc.score >= self.config.local_rel_score_ratio * max(0.0, best_global.score))
                     ):
                         best_local, best_local_hid = top_loc, None
 
+        if mode:
+            sem_info = self._semantic_summary()
+            sem_info.update(ranking_changed=bool(best_global is not shadow_best),
+                            anchor_changed=bool(not np.allclose(best_global.goal_xy, shadow_goal)),
+                            uniform_max=uniform_score(shadow_best))
+            if can_try_local and local_cands:
+                physical_local = physical_order(local_cands)[0][0]
+                shadow_local = bool(physical_local.actions and physical_gain(physical_local) >= self.config.local_search_min_gain
+                                    and relative_gate(uniform_score(physical_local), matching_pool, self.config.local_rel_score_ratio))
+            sem_info["local_trigger_changed"] = shadow_local != (best_local is not None)
         if best_local is not None:
             is_verify = best_local.kind == "local_verify"
             if is_verify:
@@ -2145,6 +2207,8 @@ class SearchVerifyNBVPlanner:
                 info["g_search"] = round(best_local.j_unc, 4)
                 info["g_verify"] = round(best_local.j_tar, 4)
                 info["plan_len"] = len(best_local.actions)
+                if mode:
+                    info["semantic"] = sem_info
                 if cf_diag_meta:
                     info.update(cf_diag_meta)
                 self.rank_diff_steps += 1
@@ -2165,7 +2229,7 @@ class SearchVerifyNBVPlanner:
             self._stashed_goal = None
             matched_stash: Optional[Tuple[ViewpointCandidate, Optional[int]]] = None
             best_d = float("inf")
-            for cand, hid in global_cands:
+            for cand, hid in matching_pool:
                 if cand.kind != "frontier":
                     continue
                 d = float(np.linalg.norm(cand.goal_xy - stashed.anchor_xy))
@@ -2173,7 +2237,7 @@ class SearchVerifyNBVPlanner:
                     best_d = d
                     matched_stash = (cand, hid)
             if matched_stash is not None:
-                rem_g = matched_stash[0].j_unc + self.config.lambda_v * matched_stash[0].j_tar
+                rem_g = physical_gain(matched_stash[0]) + self.config.lambda_v * matched_stash[0].j_tar
                 if rem_g >= self.lc.min_hold_gain:
                     chosen, chosen_hid = matched_stash
                     reason = "resume_stashed_goal"
@@ -2215,7 +2279,7 @@ class SearchVerifyNBVPlanner:
                 # Match closest candidate within unified goal_match_radius_m (0.85 m)
                 matched_pair: Optional[Tuple[ViewpointCandidate, Optional[int]]] = None
                 best_d = float("inf")
-                for cand, hid in global_cands:
+                for cand, hid in matching_pool:
                     if cand.kind != ag.kind:
                         continue
                     d = float(np.linalg.norm(cand.goal_xy - ag.anchor_xy))
@@ -2229,8 +2293,11 @@ class SearchVerifyNBVPlanner:
                     commit_switch = True
                 else:
                     matched_cand, matched_hid = matched_pair
-                    rem_gain = matched_cand.j_unc + self.config.lambda_v * matched_cand.j_tar
+                    rem_gain = physical_gain(matched_cand) + self.config.lambda_v * matched_cand.j_tar
                     cooled = (step - ag.set_step) >= self.lc.switch_cooldown_steps
+                    if mode and rem_gain >= self.lc.min_hold_gain and not (
+                            cooled and uniform_score(shadow_best) - uniform_score(matched_cand) > self.lc.delta_switch):
+                        shadow_goal = ag.anchor_xy
                     if rem_gain < self.lc.min_hold_gain:
                         self.persistence_breaks += 1
                         reason = "low_gain_switch"
@@ -2315,6 +2382,12 @@ class SearchVerifyNBVPlanner:
             "n_suspected": len(self.verify_mgr.suspected()),
             "reset_pointnav": reset_pn,
         }
+        if mode:
+            if reason == "resume_stashed_goal":
+                shadow_goal = nav_goal_xy
+            sem_info.update(uniform_goal=None if shadow_local else np.round(shadow_goal, 4).tolist(),
+                            goal_changed=None if shadow_local else bool(not np.allclose(nav_goal_xy, shadow_goal)))
+            info["semantic"] = sem_info
         if cf_diag_meta:
             info.update(cf_diag_meta)
         self.last_decision = info

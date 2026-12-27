@@ -273,6 +273,10 @@ def evaluate_spatial_gain(
     ell_unknown_m: float = 1.2,
     virtual_q: Optional[Dict[int, float]] = None,
     update_virtual_q: bool = False,
+    weights_2d=None,
+    support_2d=None,
+    neutral_legacy=False,
+    diagnostics=None,
 ) -> Tuple[float, float, float, int, int]:
     """E0: Unified expected-area spatial marginal observation gain.
 
@@ -310,10 +314,13 @@ def evaluate_spatial_gain(
     seen_known: Dict[int, float] = {}
     seen_unk: Dict[int, Tuple[float, float, float]] = {}
 
+    uniform_known = uniform_unknown = inherited = 0.
+    unsupported = 0
     for ray_i in range(n_r):
+        window = []
         ca = float(cos_a[ray_i])
         sa = float(sin_a[ray_i])
-        last_v = 0.0
+        last_v = 1.0 if weights_2d is not None else 0.0
         d_unknown = 0.0
         in_unknown = False
         for s_idx in range(1, n_steps + 1):
@@ -328,6 +335,9 @@ def evaluate_spatial_gain(
                 break
             if not explored[gi, gj]:
                 if not in_unknown:
+                    if weights_2d is not None and not neutral_legacy:
+                        recent = [w for dist, w in window if r_m - dist <= .5 + 1e-9]
+                        last_v = sum(recent) / len(recent) if recent else 1.
                     in_unknown = True
                     d_unknown = 0.0
                 else:
@@ -344,7 +354,14 @@ def evaluate_spatial_gain(
                 if in_unknown:
                     # Do not propagate past unknown back into disconnected known rooms
                     break
-                if use_sem:
+                if weights_2d is not None:
+                    if neutral_legacy:
+                        # Preserve last positive supported value, with neutral fallback.
+                        if support_2d[gi, gj] >= .25 and val_2d[gi, gj] > 0:
+                            last_v = float(weights_2d[gi, gj])
+                    else:
+                        window.append((r_m, float(weights_2d[gi, gj])))
+                elif use_sem:
                     vh = float(val_2d[gi, gj])
                     if vh > 0.0:
                         last_v = vh
@@ -378,7 +395,13 @@ def evaluate_spatial_gain(
                     q_prev[k_i] = vq
 
         dq = np.maximum(0.0, q_hat - q_prev)
-        if use_sem:
+        if diagnostics is not None:
+            uniform_known = float(np.sum(kappa * dq) * cell_area)
+            if support_2d is not None:
+                unsupported += int(np.sum(support_2d[gi, gj] < .25))
+        if weights_2d is not None:
+            w_sem = weights_2d[gi, gj]
+        elif use_sem:
             w_sem = alpha_0 + alpha_1 * np.maximum(val_2d[gi, gj].astype(np.float64), 0.0)
         else:
             w_sem = alpha_0
@@ -418,6 +441,14 @@ def evaluate_spatial_gain(
 
         dq_u = np.maximum(0.0, q_hat_u - q_prev_u)
         w_sem_u = (alpha_0 + alpha_1 * v_adj) if use_sem else alpha_0
+        if weights_2d is not None:
+            w_sem_u = v_adj
+        if diagnostics is not None:
+            physical = pvis_u * kappa_u * dq_u * cell_area
+            uniform_unknown = float(np.sum(pvis_u * kappa_u * dq_u) * cell_area)
+            inherited = float(np.sum(physical * (np.abs(w_sem_u - 1.) > 1e-12)))
+            if support_2d is not None:
+                unsupported += int(np.sum(support_2d[gi_u, gj_u] < .25))
         g_unknown = float(np.sum(pvis_u * kappa_u * w_sem_u * dq_u) * cell_area)
 
         if virtual_q is not None and update_virtual_q:
@@ -427,6 +458,10 @@ def evaluate_spatial_gain(
                 if q_eff > q_prev_u[k_i]:
                     virtual_q[int(fl)] = q_eff
 
+    if diagnostics is not None:
+        diagnostics.update(uniform=uniform_known + uniform_unknown, weighted=g_known + g_unknown,
+                           unknown=uniform_unknown, inherited=inherited, unsupported=unsupported,
+                           cells=len(seen_known) + len(seen_unk))
     return float(g_known + g_unknown), float(g_known), float(g_unknown), len(seen_known), len(seen_unk)
 
 
