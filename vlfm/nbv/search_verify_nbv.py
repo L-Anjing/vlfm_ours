@@ -22,6 +22,7 @@ Modes:
                                      continuous parallax discounting + local/remote verify routing.
 """
 from collections import deque
+from .branch_semantic import FRESH_SEMANTIC_MODES, select_fresh_semantic_frontier
 from .semantic_gain import METHODS, calibration, weights, physical_order, physical_gain, uniform_score, relative_gate
 from dataclasses import asdict, dataclass, field
 import math
@@ -105,6 +106,7 @@ class ActiveGoalState:
     hold_start_xy: np.ndarray
     hold_start_step: int
     hyp_id: Optional[int] = None
+    initial_geo_deficit: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,10 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
     passive_instance_memory: bool = False            # F1 passive multi-view instance memory (zero nav impact)
     verify_gain_mode: str = "legacy_novelty"         # "legacy_novelty" | "quality_marginal" (F2, F3)
     unified_counterfactual_verify: bool = False      # F3 joint pi_0 vs pi_s vs pi_v without verify preemption
+    fresh_semantic_mode: str = ""                    # "" | "tiebreak" | "ranking" | "bounded_bonus" (Fresh Global Selection only)
+    fresh_sem_radius_m: float = 0.5
+    fresh_sem_tiebreak_delta: float = 0.08
+    fresh_sem_bonus_beta: float = 0.25
 
     def __post_init__(self) -> None:
         if self.exploration_mode not in SEARCH_VERIFY_MODES:
@@ -196,6 +202,8 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
             raise ValueError(f"Unsupported spatial_gain_mode: {self.spatial_gain_mode}")
         if self.verify_gain_mode not in ("legacy_novelty", "quality_marginal"):
             raise ValueError(f"Unsupported verify_gain_mode: {self.verify_gain_mode}")
+        if self.fresh_semantic_mode not in FRESH_SEMANTIC_MODES:
+            raise ValueError(f"Unsupported fresh_semantic_mode: {self.fresh_semantic_mode}")
 
     @classmethod
     def from_variant(cls, variant: str, global_nav: str = "pointnav", **overrides: Any) -> "SearchVerifyConfig":
@@ -226,6 +234,27 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
                 spatial_gain_mode="expected_area",
                 alpha_0=1.00,
                 alpha_1=0.0,
+            ),
+            "fresh_sem_tiebreak": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+                alpha_0=1.00,
+                alpha_1=0.0,
+                fresh_semantic_mode="tiebreak",
+            ),
+            "fresh_sem_ranking": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+                alpha_0=1.00,
+                alpha_1=0.0,
+                fresh_semantic_mode="ranking",
+            ),
+            "fresh_sem_bounded_bonus": dict(
+                exploration_mode="marginal_search",
+                spatial_gain_mode="expected_area",
+                alpha_0=1.00,
+                alpha_1=0.0,
+                fresh_semantic_mode="bounded_bonus",
             ),
             "e1": dict(
                 exploration_mode="marginal_search",
@@ -274,6 +303,8 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
                 unified_counterfactual_verify=True,
             ),
         }
+        if v in ("random_reobs", "geometry_only_reobs"):
+            presets[v] = presets["expected_area_uniform"].copy()
         if v in METHODS:
             presets[v] = dict(exploration_mode="marginal_search", spatial_gain_mode="expected_area",
                               semantic_mode=METHODS[v][1])
@@ -1056,6 +1087,8 @@ class SearchVerifyNBVPlanner:
 
     def reset(self) -> None:
         self.spatial_map.reset()
+        if self.config.variant_name in ("random_reobs", "geometry_only_reobs"):
+            self.selection_rng = np.random.default_rng(int(os.getenv("LOCAL_SELECTION_SEED", "100")))
         self._astar_nav.reset()
         self.verify_mgr.reset()
 
@@ -2168,6 +2201,15 @@ class SearchVerifyNBVPlanner:
                 shadow_local = bool(physical_local.actions and physical_gain(physical_local) >= self.config.local_search_min_gain
                                     and relative_gate(uniform_score(physical_local), matching_pool, self.config.local_rel_score_ratio))
             sem_info["local_trigger_changed"] = shadow_local != (best_local is not None)
+        inspection = getattr(self, "inspection", None)
+        if inspection is not None and can_try_local and best_local is None:
+            best_local = inspection.propose(
+                step, rxy, h, explored, occupied, local_cands, global_cands, self.lc.min_hold_gain)
+        if best_local is not None and self.config.variant_name in ("random_reobs", "geometry_only_reobs"):
+            from .local_selection import select_after_trigger
+            best_local, selection_log = select_after_trigger(
+                self, local_cands, best_global.score, occupied, explored, q_best, ppm, origin)
+            cf_diag_meta["matched_selection"] = selection_log
         if best_local is not None:
             is_verify = best_local.kind == "local_verify"
             if is_verify:
@@ -2251,6 +2293,7 @@ class SearchVerifyNBVPlanner:
                         set_step=stashed.set_step,
                         hold_start_xy=rxy.copy(),
                         hold_start_step=int(step),
+                        initial_geo_deficit=stashed.initial_geo_deficit,
                     )
 
         # 6) Unified Global Goal Lifecycle (single source of truth thresholds)
@@ -2302,7 +2345,7 @@ class SearchVerifyNBVPlanner:
                         self.persistence_breaks += 1
                         reason = "low_gain_switch"
                         commit_switch = True
-                    elif cooled and (best_global.score - matched_cand.score) > self.lc.delta_switch:
+                    elif cooled and (best_global.score - matched_cand.score) > (self.lc.delta_switch + ag.initial_geo_deficit):
                         self.persistence_breaks += 1
                         reason = "hysteresis_margin_switch"
                         commit_switch = True
@@ -2312,7 +2355,35 @@ class SearchVerifyNBVPlanner:
                         reason = "hold_hysteresis"
                         commit_switch = False
 
+        if inspection is not None and inspection.pending is not None:
+            replacement = inspection.compare(policy, step, rxy, h, chosen, global_cands, self.lc.min_hold_gain)
+            if replacement is not None:
+                chosen, chosen_hid = replacement
+                commit_switch = True
+                reason = "entrance_defer"
+
+        fresh_sem_diag: Optional[Dict[str, Any]] = None
         if commit_switch:
+            if self.config.fresh_semantic_mode and chosen.kind == "frontier":
+                excl_xy = (
+                    self._active_goal.anchor_xy
+                    if (
+                        self._active_goal is not None
+                        and reason in ("arrived_switch", "stall_switch", "low_gain_switch", "hysteresis_margin_switch")
+                    )
+                    else None
+                )
+                (chosen, chosen_hid), fresh_sem_diag = select_fresh_semantic_frontier(
+                    global_cands,
+                    value_map,
+                    self.config.fresh_semantic_mode,
+                    radius_m=self.config.fresh_sem_radius_m,
+                    tiebreak_delta=self.config.fresh_sem_tiebreak_delta,
+                    bonus_beta=self.config.fresh_sem_bonus_beta,
+                    min_gain=self.lc.min_hold_gain,
+                    exclude_anchor_xy=excl_xy,
+                    exclude_radius_m=self.lc.goal_match_radius_m,
+                )
             if self._active_goal is not None:
                 self.global_switches += 1
                 if abandoned_now:
@@ -2335,6 +2406,7 @@ class SearchVerifyNBVPlanner:
                 hold_start_xy=rxy.copy(),
                 hold_start_step=int(step),
                 hyp_id=chosen_hid,
+                initial_geo_deficit=max(0.0, float(best_global.score) - float(chosen.score)) if fresh_sem_diag is not None else 0.0,
             )
             self._next_goal_id += 1
             self._active_path_accum_m = 0.0
@@ -2388,6 +2460,8 @@ class SearchVerifyNBVPlanner:
             sem_info.update(uniform_goal=None if shadow_local else np.round(shadow_goal, 4).tolist(),
                             goal_changed=None if shadow_local else bool(not np.allclose(nav_goal_xy, shadow_goal)))
             info["semantic"] = sem_info
+        if fresh_sem_diag is not None:
+            info["fresh_sem"] = fresh_sem_diag
         if cf_diag_meta:
             info.update(cf_diag_meta)
         self.last_decision = info
