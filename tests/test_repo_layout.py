@@ -46,6 +46,14 @@ FORBIDDEN_VLFM_PACKAGES = {
 
 
 class TestRepoLayout(unittest.TestCase):
+    def test_method_changelog_newest_first(self) -> None:
+        from datetime import date
+
+        lines = (REPO_ROOT / "docs/UPDATE.md").read_text().splitlines()
+        dates = [date.fromisoformat(line[3:]) for line in lines if line.startswith("## ")]
+        self.assertTrue(dates)
+        self.assertEqual(dates, sorted(set(dates), reverse=True))
+
     def test_root_directories_and_files_whitelisted(self) -> None:
         bad_dirs, bad_files = [], []
         for entry in REPO_ROOT.iterdir():

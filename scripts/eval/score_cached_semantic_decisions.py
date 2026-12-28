@@ -1,4 +1,4 @@
-"""Algebraic addendum to the existing frozen summary. No rendering, inference or rollout."""
+"""Algebraic addendum to the existing frozen summary. Publish verified cached videos after scoring."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -435,4 +435,6 @@ def update():
 if __name__ == "__main__":
     with (CACHE / "study.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        from scripts.eval.publish_semantic_offline import finalize_study
         update()
+        finalize_study()

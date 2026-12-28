@@ -153,3 +153,19 @@ def test_uniform_can_choose_the_same_correction_without_blocking_it():
     assert outcomes["Correct flips also selected by held Uniform"][0]
     assert not outcomes["Correct flips blocked"][0]
     assert outcomes["Net blocked benefit"][0] == 0
+
+
+def test_offline_journal_backfill_is_scoped_and_repeatable(tmp_path):
+    from scripts.eval.publish_semantic_offline import backfill
+
+    journal = tmp_path / "UPDATE.md"
+    name = "semantic_offline_eval_2026-12-27/frozen_uniform"
+    heading = f"### Frozen Uniform · `{name}`"
+    prior = (f"## 2026-12-28\n\n{heading}\n\nIncremental scoring\n\n"
+             f"## 2026-12-27\n\n{heading}\n\nOriginal scoring\n\n### Older method\n")
+    key = ("2026-12-27", name)
+    journal.write_text(prior)
+    backfill(journal, {key: "first result"})
+    backfill(journal, {key: "verified result"})
+    backfill(journal, {key: "verified result"})
+    assert journal.read_text() == prior.replace("### Older", "**结果**　verified result\n\n### Older")

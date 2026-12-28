@@ -970,4 +970,12 @@ if __name__ == "__main__":
     CACHE.mkdir(exist_ok=True, parents=True)
     with (CACHE / "study.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        study()
+        from scripts.eval.publish_semantic_offline import finalize_study
+        from scripts.eval.score_cached_semantic_decisions import update
+        # A sealed study is publication-only. The publisher verifies all trace and snapshot hashes.
+        manifest_path = OUT / "manifest.json"
+        if not manifest_path.exists() or json.loads(manifest_path.read_text())["status"] != "Complete":
+            study()
+        if "Cached decision diagnostics" not in json.loads((OUT / "summary.json").read_text()):
+            update()
+        finalize_study()

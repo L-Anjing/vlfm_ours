@@ -46,12 +46,10 @@ Every closed-loop experiment method (baselines, ablations, new algorithms, param
 ## 5. Automated Enforcement
 `tests/test_repo_layout.py` and `tests/test_incremental_post_eval.py` enforce these rules automatically on every test run.
 
-## 6. Semantic Experiment Logging (Mandatory)
+## 6. Method and Algorithm Changelog (Mandatory)
 
-- **Target File:** Always append entries to `docs/UPDATE.md` (do NOT create a root-level `UPDATE.md`).
-- **Trigger:** Any code logic modification, method iteration, parameter adjustment, or ablation test MUST be logged immediately before or after execution.
-- **Semantic Naming & Directory Sync:** Never use meaningless codes such as `A/B/C/D` or `exp1/exp2` to label experiments or ablations. Use concise, descriptive keywords (e.g., `no_threshold`, `ema_smooth`, `focal_loss`) that match the exact 3-level path `results/active/<experiment_name>_<YYYY-MM-DD>/<method_name>/` and runtime log `runtime/logs/<experiment_name>.log`.
-- **Concise Format (2–3 Lines per Change):** Keep each entry brief and scannable, including only:
-  - Date & semantic `<experiment_name>_<YYYY-MM-DD>/<method_name>` (aligned with `results/active/<experiment_name>_<YYYY-MM-DD>/<method_name>/`)
-  - Core logic change and intended purpose
-- **Objective Result Backfill (1–2 Lines):** Once evaluation completes, append the result directly under the matching entry. Report **only objective observations and metric deltas** (e.g., recall/F1/latency changes vs. baseline). **Do NOT make subjective conclusions** (e.g., avoid phrases like "this method fails," "performs poorly," or "is ineffective"); keep evaluations strictly neutral and data-bound.
+- **Scope.** Keep only research method changes and changes to algorithm or scientific evaluation logic in `docs/UPDATE.md`. Record a new decision rule, scoring formula, model assumption, ablation, or metric definition when it changes what is being tested. Include a parameter change only when it defines a new method variant.
+- **Exclude operational work.** Video rendering, playback, HUD changes, publication, integrity checks, reruns of unchanged methods, test runs, job status, file moves, repository maintenance and documentation edits never get entries. Keep those details in the appropriate artifacts or runtime logs. Section 4 still applies.
+- **Newest first.** Use one `## YYYY-MM-DD` heading per change date, newest date directly below the title. Insert the newest method first within that date. Place historical backfills at their original change date. Never move a method to the top just because results arrived later.
+- **Entry format.** Use a short `###` descriptive method heading. When an experiment exists, include its exact `<experiment_name>_<YYYY-MM-DD>/<method_name>` relative to `results/active/`. Avoid opaque codes. Describe what changed and why in one or two lines.
+- **Results.** Once evaluated, fill in or replace the `**结果**` paragraph directly under the matching change. Include only objective metrics and deltas. Never create a standalone entry for results, a replay, or the act of updating the journal. Publishing a video must leave the journal unchanged.
