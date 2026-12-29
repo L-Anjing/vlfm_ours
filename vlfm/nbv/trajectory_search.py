@@ -277,6 +277,7 @@ def evaluate_spatial_gain(
     support_2d=None,
     neutral_legacy=False,
     diagnostics=None,
+    residual_mode: str = "positive",
 ) -> Tuple[float, float, float, int, int]:
     """E0: Unified expected-area spatial marginal observation gain.
 
@@ -394,7 +395,12 @@ def evaluate_spatial_gain(
                 if vq is not None and vq > q_prev[k_i]:
                     q_prev[k_i] = vq
 
-        dq = np.maximum(0.0, q_hat - q_prev)
+        if residual_mode == "multiplicative":
+            dq = q_hat * np.maximum(0.0, 1.0 - q_prev)
+        elif residual_mode == "positive":
+            dq = np.maximum(0.0, q_hat - q_prev)
+        else:
+            raise ValueError(f"Unsupported residual_mode: {residual_mode}")
         if diagnostics is not None:
             uniform_known = float(np.sum(kappa * dq) * cell_area)
             if support_2d is not None:

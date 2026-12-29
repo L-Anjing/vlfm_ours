@@ -200,7 +200,7 @@ __pycache__/
 /data/
 /references/
 
-# BAMOS/VLFM experiment results, archives, videos, and model artifacts
+# experiment results, archives, videos, and model artifacts
 /results/
 /archives/
 *.mp4
@@ -208,7 +208,6 @@ __pycache__/
 *.pth
 *.pt
 
-scripts/
-results/
-tb/
+# Local-only operational scripts and backup files (never commit local experiment helpers)
+/scripts/
 *.bak

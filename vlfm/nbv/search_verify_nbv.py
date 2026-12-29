@@ -303,7 +303,7 @@ class SearchVerifyConfig(RefBeliefLiteConfig):
                 unified_counterfactual_verify=True,
             ),
         }
-        if v in ("random_reobs", "geometry_only_reobs"):
+        if v in ("random_reobs", "geometry_only_reobs", "binary_coverage_reobs", "multiplicative_reobs"):
             presets[v] = presets["expected_area_uniform"].copy()
         if v in METHODS:
             presets[v] = dict(exploration_mode="marginal_search", spatial_gain_mode="expected_area",
@@ -1087,7 +1087,7 @@ class SearchVerifyNBVPlanner:
 
     def reset(self) -> None:
         self.spatial_map.reset()
-        if self.config.variant_name in ("random_reobs", "geometry_only_reobs"):
+        if self.config.variant_name in ("random_reobs", "geometry_only_reobs", "binary_coverage_reobs", "multiplicative_reobs"):
             self.selection_rng = np.random.default_rng(int(os.getenv("LOCAL_SELECTION_SEED", "100")))
         self._astar_nav.reset()
         self.verify_mgr.reset()
@@ -1414,6 +1414,7 @@ class SearchVerifyNBVPlanner:
         step: Optional[int] = None,
         allowed_hyp_ids: Optional[Set[int]] = None,
         local: bool = False,
+        residual_mode: str = "positive",
     ) -> Tuple[float, float, float, int, int, Optional[int]]:
         if self.config.spatial_gain_mode == "expected_area" and not self.config.is_spatialnav_style:
             mode = self.config.semantic_mode
@@ -1440,6 +1441,7 @@ class SearchVerifyNBVPlanner:
                 n_rays=self.config.n_rays,
                 ray_step_m=self.config.ray_step_m,
                 ell_unknown_m=self.config.ell_unknown_m,
+                residual_mode=residual_mode,
             )
             if mode:
                 diag["score"] = diag["uniform"] - cost_term
@@ -2205,7 +2207,12 @@ class SearchVerifyNBVPlanner:
         if inspection is not None and can_try_local and best_local is None:
             best_local = inspection.propose(
                 step, rxy, h, explored, occupied, local_cands, global_cands, self.lc.min_hold_gain)
-        if best_local is not None and self.config.variant_name in ("random_reobs", "geometry_only_reobs"):
+        if best_local is not None and self.config.variant_name in (
+            "random_reobs",
+            "geometry_only_reobs",
+            "binary_coverage_reobs",
+            "multiplicative_reobs",
+        ):
             from .local_selection import select_after_trigger
             best_local, selection_log = select_after_trigger(
                 self, local_cands, best_global.score, occupied, explored, q_best, ppm, origin)
