@@ -1726,6 +1726,19 @@ class SearchVerifyNBVPlanner:
         value_map: Any,
         step: int,
     ) -> Tuple[str, Optional[int], Optional[np.ndarray], Dict[str, Any]]:
+        arm = getattr(self, "pointnav_control", "")
+        if arm:
+            from vlfm.nbv.pointnav_controls import history, prioritize
+            self.control_log = {}
+        shadow = None
+        if (arm == "expected_area_active_goal_reference" and not self._local_active
+                and not self._escape_scan_remaining and step >= self.config.local_min_step
+                and step - self._last_local_end_step >= self.config.local_cooldown_steps):
+            import copy
+            shadow = copy.deepcopy(self)
+            shadow.pointnav_control = ""
+            shadow._sample_discrete_local_candidates = lambda *a, **kw: []
+            shadow.alternative_score = None
         self.explore_steps += 1
         rxy = np.asarray(robot_xy, dtype=float).reshape(2)
         h = float(heading)
@@ -1740,6 +1753,8 @@ class SearchVerifyNBVPlanner:
         self._apply_temp_blocked_to_safe_grid(safe_grid, step)
         ppm, origin = safe_grid.ppm, safe_grid.origin
         q_best = self.spatial_map.b_sp
+        if arm == "expected_area_binary050_full":
+            q_best = history(q_best)
         mode = self.config.semantic_mode
         val_2d = None if mode == "obs_only_attenuation" else self._extract_value_2d(value_map)
         if mode:
@@ -2025,7 +2040,10 @@ class SearchVerifyNBVPlanner:
             for (cand, _), diag in zip(global_cands, self._gains[False]):
                 self._physical_fields(cand, diag)
             physical_pool = physical_order(global_cands)
-        global_cands.sort(key=lambda item: item[0].score, reverse=True)
+        if arm:
+            self.control_log = prioritize(global_cands, arm)
+        if not arm or "fallback" in self.control_log:
+            global_cands.sort(key=lambda item: item[0].score, reverse=True)
 
         # Subsystem A: Stall-safe emergency fallback — NEVER pick a suppressed frontier!
         if not global_cands:
@@ -2069,6 +2087,7 @@ class SearchVerifyNBVPlanner:
                 return "local_reobs", int(TURN_LEFT), None, info
 
         best_global, best_global_hid = global_cands[0]
+        gate_reference = self.control_log.get("best", best_global.score) if arm else best_global.score
         matching_pool = (physical_pool or global_cands) if mode else global_cands
         shadow_best = matching_pool[0][0]
         shadow_goal = shadow_best.goal_xy
@@ -2186,10 +2205,20 @@ class SearchVerifyNBVPlanner:
                     best_local, best_local_hid = top_loc, top_hid
                 elif top_loc.kind == "local_reobs" and not has_local_sus and len(top_loc.actions) > 0:
                     min_g = self.config.local_sn_min_gain if self.config.is_spatialnav_style else self.config.local_search_min_gain
+                    if shadow is not None:
+                        _, _, _, alt_info = shadow.select_and_act(None, robot_xy, heading, frontiers,
+                                                                  obstacle_map, value_map, step)
+                        fallback = shadow.alternative_score is None or "fallback" in self.control_log
+                        if not fallback:
+                            gate_reference = shadow.alternative_score
+                        self.control_log.update(reference_fallback=fallback, reason=alt_info.get("reason"))
+                    if arm:
+                        self.control_log.update(reference=float(gate_reference), raw=float(top_loc.j_unc),
+                                                net=float(top_loc.score))
                     if (
                         top_loc.j_unc >= min_g
                         and (relative_gate(top_loc.score, matching_pool, self.config.local_rel_score_ratio)
-                             if mode else top_loc.score >= self.config.local_rel_score_ratio * max(0.0, best_global.score))
+                             if mode else top_loc.score >= self.config.local_rel_score_ratio * max(0.0, gate_reference))
                     ):
                         best_local, best_local_hid = top_loc, None
 
@@ -2443,6 +2472,8 @@ class SearchVerifyNBVPlanner:
 
         # Navigate strictly toward stable anchor_xy (eliminates >0.10m jitter PointNav resets on held frontiers)
         nav_goal_xy = self._active_goal.anchor_xy.copy() if self._active_goal is not None else chosen.goal_xy.copy()
+        if hasattr(self, "alternative_score"):
+            self.alternative_score = chosen.score
         reset_pn = bool(self._need_pointnav_reset)
         self._need_pointnav_reset = False
 
