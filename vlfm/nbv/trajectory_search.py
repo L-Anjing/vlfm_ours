@@ -278,6 +278,8 @@ def evaluate_spatial_gain(
     neutral_legacy=False,
     diagnostics=None,
     residual_mode: str = "positive",
+    excluded_cells=None,
+    cell_records=None,
 ) -> Tuple[float, float, float, int, int]:
     """E0: Unified expected-area spatial marginal observation gain.
 
@@ -395,12 +397,19 @@ def evaluate_spatial_gain(
                 if vq is not None and vq > q_prev[k_i]:
                     q_prev[k_i] = vq
 
-        if residual_mode == "multiplicative":
+        if residual_mode == "matched_binary050":
+            from .pointnav_controls import matched_residual
+            dq = matched_residual(q_hat, q_prev)
+        elif residual_mode == "multiplicative":
             dq = q_hat * np.maximum(0.0, 1.0 - q_prev)
         elif residual_mode == "positive":
             dq = np.maximum(0.0, q_hat - q_prev)
         else:
             raise ValueError(f"Unsupported residual_mode: {residual_mode}")
+        if excluded_cells is not None:
+            dq[excluded_cells.flat[flats]] = 0.
+        if cell_records is not None:
+            cell_records.append((flats, q_hat, kappa * dq * cell_area, False))
         if diagnostics is not None:
             uniform_known = float(np.sum(kappa * dq) * cell_area)
             if support_2d is not None:
@@ -445,7 +454,15 @@ def evaluate_spatial_gain(
                 if vq is not None:
                     q_prev_u[k_i] = vq
 
-        dq_u = np.maximum(0.0, q_hat_u - q_prev_u)
+        if residual_mode == "matched_binary050":
+            from .pointnav_controls import matched_residual
+            dq_u = matched_residual(q_hat_u, q_prev_u)
+        else:
+            dq_u = np.maximum(0.0, q_hat_u - q_prev_u)
+        if excluded_cells is not None:
+            dq_u[excluded_cells.flat[flats_u]] = 0.
+        if cell_records is not None:
+            cell_records.append((flats_u, q_hat_u, pvis_u * kappa_u * dq_u * cell_area, True))
         w_sem_u = (alpha_0 + alpha_1 * v_adj) if use_sem else alpha_0
         if weights_2d is not None:
             w_sem_u = v_adj

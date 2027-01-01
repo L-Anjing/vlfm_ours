@@ -25,3 +25,10 @@ def prioritize(pool, arm):
                 probe=first.pose_xy.tolist(), anchor=first.goal_xy.tolist(),
                 expected_anchor=leader.goal_xy.tolist(), changed=first.frontier_idx != leader.frontier_idx,
                 changed_probe=first is not leader, n=len(pool))
+
+
+MATCHED_BINARY = "expected_area_matched_binary050"
+
+
+def matched_residual(prediction, memory):
+    return ((prediction >= .50) & (memory < .50)).astype(np.float64)

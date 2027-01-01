@@ -1420,6 +1420,8 @@ class SearchVerifyNBVPlanner:
             mode = self.config.semantic_mode
             uniform = bool(mode and (local != (mode == "local_legacy")))
             diag = {} if mode else None
+            matched = getattr(self, "pointnav_control", "") == "expected_area_matched_binary050"
+            mask = getattr(self, "_fork_mask", None) if local else None
             g_search, _gk, _gu, n_k, n_u = evaluate_spatial_gain(
                 pose_xy,
                 yaw,
@@ -1441,8 +1443,11 @@ class SearchVerifyNBVPlanner:
                 n_rays=self.config.n_rays,
                 ray_step_m=self.config.ray_step_m,
                 ell_unknown_m=self.config.ell_unknown_m,
-                residual_mode=residual_mode,
+                residual_mode="matched_binary050" if matched else residual_mode,
+                excluded_cells=mask[0] if mask is not None and mask[1] <= step < mask[1]+35 else None,
             )
+            if matched:
+                self._candidate_gains[int(local)].append([_gk, _gu, g_search, g_search-cost_term])
             if mode:
                 diag["score"] = diag["uniform"] - cost_term
                 self._gains[local].append(diag)
@@ -1730,6 +1735,8 @@ class SearchVerifyNBVPlanner:
         if arm:
             from vlfm.nbv.pointnav_controls import history, prioritize
             self.control_log = {}
+            if arm == "expected_area_matched_binary050":
+                self._candidate_gains = [[], []]
         shadow = None
         if (arm == "expected_area_active_goal_reference" and not self._local_active
                 and not self._escape_scan_remaining and step >= self.config.local_min_step
@@ -2042,6 +2049,8 @@ class SearchVerifyNBVPlanner:
             physical_pool = physical_order(global_cands)
         if arm:
             self.control_log = prioritize(global_cands, arm)
+            if arm == "expected_area_matched_binary050":
+                self.control_log["gains"] = self._candidate_gains
         if not arm or "fallback" in self.control_log:
             global_cands.sort(key=lambda item: item[0].score, reverse=True)
 
@@ -2246,6 +2255,10 @@ class SearchVerifyNBVPlanner:
             best_local, selection_log = select_after_trigger(
                 self, local_cands, best_global.score, occupied, explored, q_best, ppm, origin)
             cf_diag_meta["matched_selection"] = selection_log
+        intercept = getattr(self, "_fork_intercept", None)
+        if intercept is not None:
+            best_local = intercept(self, best_local, global_cands, best_global, step, robot_xy, heading,
+                                   occupied, explored, q_best, gate_reference, can_try_local)
         if best_local is not None:
             is_verify = best_local.kind == "local_verify"
             if is_verify:

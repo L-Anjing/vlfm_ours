@@ -20,3 +20,17 @@ def test_sort():
         assert x["best"]==3.95 and pool[0][0].frontier_idx==int(arm in ARMS[:2])
         assert sorted(before)==sorted((id(c),c.score) for c,_ in pool)
     assert prioritize([],ARMS[1])["fallback"]=="geometric"
+
+def test_empty_pool_guard():
+    import torch
+    from scripts.eval.pointnav_nostop import guard
+    class Policy:
+        _multitarget=object()
+        _nbv_planner=SimpleNamespace()
+        _num_steps=263
+        def _explore(self,obs):
+            return torch.tensor([[obs]])
+    guard(Policy)
+    obj=Policy()
+    assert [obj._explore(i).item() for i in range(4)]==[2,1,2,3]
+    assert obj._nbv_planner.last_decision["reason"]=="empty_pool_no_stop"
