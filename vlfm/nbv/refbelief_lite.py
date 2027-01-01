@@ -432,6 +432,9 @@ class SpatialBeliefMap:
 
         Returns unobstructed FOV coverage ratio C_view,t in [0, 1].
         """
+        if getattr(self, "collect_visible", False):
+            empty = np.empty(0, dtype=np.int32)
+            self.visible = (empty, empty, empty, empty, empty)
         occ = np.asarray(occupied, dtype=bool)
         exp = np.asarray(explored, dtype=bool)
         if occ.shape != self._b_sp.shape:
@@ -496,6 +499,8 @@ class SpatialBeliefMap:
                 -0.5 * (vy / max(sp.sigma_r_m, 1e-6)) ** 2
                 - 0.5 * ((vx - sp.optimal_range_m) / max(sp.sigma_a_m, 1e-6)) ** 2
             ).astype(np.float32)
+            if getattr(self, "collect_visible", False):
+                self.visible = (vr, vc, support, vx, vy)
             if self.window_k is not None:
                 self._recent_frames.append((vr, vc, support))
                 self._b_sp.fill(0.0)

@@ -1087,6 +1087,8 @@ class SearchVerifyNBVPlanner:
 
     def reset(self) -> None:
         self.spatial_map.reset()
+        if getattr(self, "representation", None) is not None:
+            self.representation.reset()
         if self.config.variant_name in ("random_reobs", "geometry_only_reobs", "binary_coverage_reobs", "multiplicative_reobs"):
             self.selection_rng = np.random.default_rng(int(os.getenv("LOCAL_SELECTION_SEED", "100")))
         self._astar_nav.reset()
@@ -1223,6 +1225,8 @@ class SearchVerifyNBVPlanner:
             origin=origin,
         )
 
+        if getattr(self, "representation", None) is not None:
+            self.representation.observe(self.spatial_map, step)
         if self.config.semantic_mode:
             self.observation_gain = float(self.spatial_map.b_sp.sum(dtype=float) - before) / self.spatial_map.ppm**2
         if self.config.is_spatialnav_style:
@@ -1421,6 +1425,12 @@ class SearchVerifyNBVPlanner:
             uniform = bool(mode and (local != (mode == "local_legacy")))
             diag = {} if mode else None
             matched = getattr(self, "pointnav_control", "") == "expected_area_matched_binary050"
+            rep = getattr(self, "representation", None)
+            decay = self.config.decay_length_m
+            if rep is not None:
+                residual_mode = rep.mode
+                if rep.arm == "expected_area_residual_no_distance_decay":
+                    decay = math.inf
             mask = getattr(self, "_fork_mask", None) if local else None
             g_search, _gk, _gu, n_k, n_u = evaluate_spatial_gain(
                 pose_xy,
@@ -1439,7 +1449,7 @@ class SearchVerifyNBVPlanner:
                 weights_2d=self._weights if mode and not local else None,
                 support_2d=self._support if mode else None,
                 neutral_legacy=mode == "neutral_legacy",
-                decay_length_m=self.config.decay_length_m,
+                decay_length_m=decay,
                 n_rays=self.config.n_rays,
                 ray_step_m=self.config.ray_step_m,
                 ell_unknown_m=self.config.ell_unknown_m,
@@ -1762,6 +1772,8 @@ class SearchVerifyNBVPlanner:
         q_best = self.spatial_map.b_sp
         if arm == "expected_area_binary050_full":
             q_best = history(q_best)
+        if getattr(self, "representation", None) is not None:
+            q_best = self.representation.history(q_best)
         mode = self.config.semantic_mode
         val_2d = None if mode == "obs_only_attenuation" else self._extract_value_2d(value_map)
         if mode:

@@ -2,6 +2,30 @@
 
 ## 2027-01-01
 
+### 残差去距离折扣 · `pointnav_representation_2027-01-01/expected_area_residual_no_distance_decay`
+
+仅在已知和未知候选评分中移除外乘距离折扣，保留高斯、未知延伸、路径与动作代价和原门控。
+
+**结果**　共同 16 集、78 GT 顺序 Strict-ID MT-AUC 0.384995，较连续残差 -0.109444，按集配对 95% 区间 [-0.18976, -0.03669]。38 TP、25 FP，252 次补观共 1,158 步。
+
+### SESM 记忆移植 · `pointnav_representation_2027-01-01/expected_area_sesm_memory`
+
+将 SpatialNav 的真实视场置信度、全图 MobileSAM 支持及对数计数移植到共同可见域，归一化剩余需求乘 ExpectedArea 的预测质量。
+
+**结果**　共同 16 集、78 GT 顺序 Strict-ID MT-AUC 0.363588，较最大值乘法 -0.056541，按集配对 95% 区间 [-0.10978, -0.00601]。39 TP、26 FP，346 次补观共 1,120 步。
+
+### 有界累计乘法 · `pointnav_representation_2027-01-01/expected_area_cumulative_multiplicative`
+
+候选乘法不变，每帧仅在真实可见格累加剩余量乘本帧质量，比较有界累计与最大值历史。
+
+**结果**　共同 16 集、78 GT 顺序 Strict-ID MT-AUC 0.456480，较最大值乘法 +0.036351，按集配对 95% 区间 [-0.02317, 0.09817]。43 TP、28 FP，194 次补观共 857 步。
+
+### 最大值乘法 · `pointnav_representation_2027-01-01/expected_area_max_multiplicative_full`
+
+保持实际观测的逐格最大质量，所有候选由正残差改为预测质量乘剩余量，比较读出规则。
+
+**结果**　共同 16 集、78 GT 顺序 Strict-ID MT-AUC 0.420129，较连续残差 -0.074310，按集配对 95% 区间 [-0.12573, -0.02346]。44 TP、23 FP，228 次补观共 924 步。
+
 ### 等步数时间积分 · `pointnav_equal_horizon_2027-01-01/equal_horizon_latency`
 
 对同一组最长 12 步的完整预测路径累加逐步覆盖面积，只有局部路径的积分严格超过正常导航时才启动补观。仅执行至多 6 步的局部段。
